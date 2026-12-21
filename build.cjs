@@ -1,0 +1,18 @@
+const fs = require('node:fs/promises');
+const path = require('node:path');
+
+const files = [
+  'index.html', 'favicon.svg', 'style.css', 'speech.js', 'edge-speech.js',
+  'app.js', 'library.js', 'library-ui.js', 'learning.js', 'package-ui.js',
+  'dexie.js', 'dexie.LICENSE'
+];
+
+async function build() {
+  const dist = path.join(__dirname, 'dist');
+  // dist is generated exclusively by this build; never publish stale files.
+  await fs.rm(dist, { recursive: true, force: true });
+  await fs.mkdir(dist, { recursive: true });
+  await Promise.all(files.map(name => fs.copyFile(path.join(__dirname, name), path.join(dist, name))));
+  console.log('Static frontend ready in dist/');
+}
+build().catch(error => { console.error(error); process.exitCode = 1; });

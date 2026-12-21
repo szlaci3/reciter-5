@@ -9,13 +9,12 @@
     if (Number.isFinite(saved[key])) $(key).value = saved[key];
   }
   let voices = [], preferred = typeof saved.voice === 'string' ? saved.voice : null;
-  $('source').value = ['browser', 'gemini'].includes(saved.source) ? saved.source : 'auto';
-  $('pc-url').value = saved.pcUrl || (/^(localhost|127\.0\.0\.1|192\.168\.|10\.)/.test(location.hostname) ? location.origin : '');
-  try { $('pc-key').value = sessionStorage.getItem('reciter-pc-key') || ''; } catch {}
-  if (!EdgeSpeech.validAccessKey($('pc-key').value)) $('pc-key').value = '';
-  let edgeVoice = saved.edgeVoice || 'en-GB-SoniaNeural';
+  $('source').value = saved.source === 'gemini' ? 'gemini' : 'browser';
+  // Discard obsolete connection credentials while keeping listening preferences.
+  delete saved.pcUrl;
+  try { sessionStorage.removeItem('reciter-pc-key'); } catch {}
   let libraryLoading = true, learningUI = null;
-  function edgeConfig() { return { warmup: true, source: $('source').value, url: $('pc-url').value.trim().replace(/\/$/, ''), key: $('pc-key').value.trim(), edgeVoice }; }
+  function edgeConfig() { return { warmup: true, source: $('source').value }; }
   const engine = new EdgeSpeech(synth, edgeConfig, message => { $('connection').textContent = 'Selected: ' + $('source').selectedOptions[0].textContent + ' · ' + message; }, $('edge-audio'));
   const voiceId = v => `${v.voiceURI}|${v.name}|${v.lang}`;
   function settings() {
@@ -24,9 +23,8 @@
   }
   function save() {
     const { pitch, rate, gap } = settings();
-    try { localStorage.setItem(storageKey, JSON.stringify({ ...(typeof saved.text === 'string' ? { text: saved.text } : {}), voice: preferred, pitch, rate, gap,
-      source: $('source').value, pcUrl: $('pc-url').value.trim(), edgeVoice })); } catch { /* Private browsing may deny storage. */ }
-    try { sessionStorage.setItem('reciter-pc-key', $('pc-key').value.trim()); } catch {}
+    try { localStorage.setItem(storageKey, JSON.stringify({ ...saved, voice: preferred, pitch, rate, gap,
+      source: $('source').value })); } catch { /* Private browsing may deny storage. */ }
   }
   function outputs() {
     $('pitch-value').value = Number($('pitch').value).toFixed(1);
@@ -72,27 +70,19 @@
     render();
   }
   $('material').addEventListener('input', textChanged);
-  engine.onVoices = list => {
-    list.sort((a, b) => Number(!a.locale.startsWith('en-GB')) - Number(!b.locale.startsWith('en-GB')) || a.name.localeCompare(b.name));
-    $('edge-voice').replaceChildren(...list.map(v => new Option(`${v.name} · ${v.gender}`, v.name)));
-    if (!list.some(v => v.name === edgeVoice)) edgeVoice = list[0].name;
-    $('edge-voice').value = edgeVoice;
-    save();
-  };
   function connect() {
     save();
-    if ($('source').value === 'browser') {
-      $('connection').textContent = 'Device voice selected. Choose Edge TTS or Gemini TTS to connect.';
+    if ($('source').value !== 'gemini') {
+      $('connection').textContent = 'Device voice selected. Choose Gemini TTS to connect.';
       return;
     }
     engine.connect();
   }
   $('connect').addEventListener('click', connect);
-  for (const id of ['pc-url', 'pc-key']) $(id).addEventListener('input', () => {
-    learningUI?.cancel(); player.stop(); engine.readyKey = null; engine.failed = true; engine.failureReason = ''; save();
+  $('source').addEventListener('change', () => {
+    learningUI?.cancel(); player.stop(); engine.failed = false; engine.failureReason = ''; save();
+    $('connection').textContent = 'Selected: ' + $('source').selectedOptions[0].textContent + ' · Press Play or Connect.';
   });
-  $('source').addEventListener('change', () => { learningUI?.cancel(); player.stop(); engine.failed = false; engine.failureReason = ''; save(); $('connection').textContent = 'Selected: ' + $('source').selectedOptions[0].textContent + ' · Press Play or Connect.'; });
-  $('edge-voice').addEventListener('change', () => { edgeVoice = $('edge-voice').value; save(); });
   $('voice').addEventListener('change', () => { preferred = $('voice').value; save(); $('voice-note').textContent = 'Your selected voice will be used for the next spoken segment.'; });
   for (const key of ['pitch', 'rate', 'gap']) $(key).addEventListener('input', () => { outputs(); save(); });
   function play() {
@@ -100,7 +90,7 @@
     if (['speaking', 'waiting'].includes(player.state)) return;
     if (player.state !== 'paused') {
       loadVoices();
-      if ($('source').value !== 'browser') engine.unlock();
+      if ($('source').value === 'gemini') engine.unlock();
     }
     player.play();
   }
@@ -126,7 +116,7 @@
   window.addEventListener('pagehide', () => { learningUI?.cancel(); player.stop(); });
   loadVoices(); textChanged();
   mountLibrary({ initialText: $('material').value, onTextChanged: textChanged, onSwitch: () => { learningUI?.cancel(); player.stop(); },
-    onUnlock: () => { learningUI?.cancel(); player.stop(); if ($('source').value !== 'browser') engine.unlock(); },
+    onUnlock: () => { learningUI?.cancel(); player.stop(); if ($('source').value === 'gemini') engine.unlock(); },
     onDocumentPlay: async id => {
       try { if (!learningUI || !await learningUI.playTopic(id)) play(); }
       catch (error) { if (document) $('package-status').textContent = error.message; }
@@ -134,9 +124,10 @@
     .then(async editor => {
       libraryLoading = false; render();
       if (editor && window.ReciterPackages) learningUI = await ReciterPackages.mount({ editor, player, play,
-        unlock: () => { if ($('source').value !== 'browser') engine.unlock(); } });
+        unlock: () => { if ($('source').value === 'gemini') engine.unlock(); } });
     })
     .catch(error => { if (document) $('package-status').textContent = 'Packages could not start: ' + error.message; })
     .finally(() => { libraryLoading = false; render(); });
-  if ($('source').value !== 'browser' && $('pc-url').value && $('pc-key').value) connect();
+  save();
+  if ($('source').value === 'gemini') connect();
 })();
