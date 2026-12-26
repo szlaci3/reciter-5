@@ -80,6 +80,16 @@ Reimporting a package updates matching topics. Unchanged text retains progress; 
 
 Database backups now include packages and progress (schema 3); older schema-2 backups remain importable. **Import learning package** is separate from backup **Add to database**, which retains its existing conflict choices.
 
+## Selected-document sync (stage A backend)
+
+The backend-only Netlify Function at `netlify/functions/reciter-sync/index.js` serves same-origin session and document-sync routes without modifying the existing device library, narration, or routes. Production sync flags and client UI are not enabled.
+
+- **Schema migration**: `netlify/database/migrations/20261226130000_reciter_sync.txt` defines the immutable revision table `reciter_sync_documents` with primary key `(account_id, document_id, revision)` and unique `(account_id, mutation_id)`. Deployment tooling renames this file to `.sql` before building.
+- **Runtime requirements**: Preinstalled `@netlify/identity` and `@netlify/database` services. No local auth or cookie replacement is included, and no automatic provisioning or background sync is performed.
+- **`/api/reciter/session`**: `GET` returns `200 {user:null}` or `200 {user:{id,email}}`. `POST` accepts `{action:'signup'|'login'|'logout', email?, password?}` with exact same-origin JSON, `verifyRequestOrigin`, and bounded body size. Signup returns `202` with a generic confirmation-email instruction; login returns `200 {user:{id,email}}`; logout returns `200 {user:null}`.
+- **`/api/reciter/documents`**: Requires an authenticated Identity session (`401` when signed out) and scopes every query by verified `user.id`. `GET` with no query returns `{documents:[{id,title,revision}]}` in stable order; `GET ?id=...` returns `{document:{id,title,text,tags,revision}}` or `404`. `PUT` requires exact same-origin JSON and validated `{id,title,text,tags,baseRevision,mutationId}`, performing an atomic conditional insert (`baseRevision=0` creates revision `1`). Identical `(mutationId, input)` replays return the original revision; stale revisions or reused `mutationId` with different input return `409`.
+- **Caching and errors**: All responses use `Cache-Control: no-store`, bounded request reads, and sanitized error payloads without provider details, passwords, tokens, or stack traces.
+
 ## Acceptance testing
 
 - Verify both functions and the app in the Netlify deploy preview with the server-only key. Confirm the WAV plays and the UI explicitly reports **Actual: Gemini TTS · gemini-4-live**. Device voice fallback is a separate outcome.

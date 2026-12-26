@@ -1,0 +1,585 @@
+import { createHash } from "node:crypto";
+import * as defaultIdentity from "@netlify/identity";
+import { getDatabase as defaultGetDatabase } from "@netlify/database";
+
+export const config = {
+  path: ["/api/reciter/session", "/api/reciter/documents"],
+};
+
+const SESSION_PATH = "/api/reciter/session";
+const DOCUMENTS_PATH = "/api/reciter/documents";
+
+const MAX_SESSION_BYTES = 16 * 1024;
+const MAX_DOCUMENT_BYTES = 512 * 1024;
+
+const DOCUMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
+const MAX_TITLE_LENGTH = 200;
+const MAX_TEXT_LENGTH = 100000;
+const MAX_TAGS = 20;
+const MAX_TAG_LENGTH = 60;
+const MAX_MUTATION_ID_LENGTH = 128;
+const MAX_EMAIL_LENGTH = 254;
+const MAX_PASSWORD_LENGTH = 1024;
+
+const BASE_HEADERS = {
+  "content-type": "application/json; charset=utf-8",
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  vary: "Origin, Cookie",
+};
+
+const LIST_DOCUMENTS_SQL = `
+  SELECT DISTINCT ON (document_id)
+    document_id,
+    title,
+    revision
+  FROM reciter_sync_documents
+  WHERE account_id = $1
+  ORDER BY document_id ASC, revision DESC
+`;
+
+const GET_DOCUMENT_SQL = `
+  SELECT document_id, title, body, tags, revision
+  FROM reciter_sync_documents
+  WHERE account_id = $1 AND document_id = $2
+  ORDER BY revision DESC
+  LIMIT 1
+`;
+
+const INSERT_DOCUMENT_REVISION_SQL = `
+  INSERT INTO reciter_sync_documents (
+    account_id,
+    document_id,
+    revision,
+    title,
+    body,
+    tags,
+    mutation_id,
+    input_fingerprint
+  )
+  SELECT
+    $1,
+    $2,
+    $6::bigint + 1,
+    $3,
+    $4,
+    $5::jsonb,
+    $7,
+    $8
+  WHERE COALESCE((
+    SELECT MAX(revision)
+    FROM reciter_sync_documents
+    WHERE account_id = $1 AND document_id = $2
+  ), 0) = $6::bigint
+  ON CONFLICT DO NOTHING
+  RETURNING document_id, title, body, tags, revision, mutation_id, input_fingerprint
+`;
+
+const SELECT_MUTATION_RECEIPT_SQL = `
+  SELECT document_id, title, body, tags, revision, mutation_id, input_fingerprint
+  FROM reciter_sync_documents
+  WHERE account_id = $1 AND mutation_id = $2
+  LIMIT 1
+`;
+
+class HttpError extends Error {
+  constructor(status, message, extraHeaders = null) {
+    super(message);
+    this.status = status;
+    this.extraHeaders = extraHeaders;
+  }
+}
+
+function jsonResponse(status, payload, extraHeaders = null) {
+  const headers = new Headers(BASE_HEADERS);
+  if (extraHeaders) {
+    for (const [key, value] of Object.entries(extraHeaders)) {
+      headers.set(key, value);
+    }
+  }
+  return new Response(JSON.stringify(payload), { status, headers });
+}
+
+function resolveIdentity(identity) {
+  if (identity && typeof identity.getUser === "function") {
+    return identity;
+  }
+  if (identity?.default && typeof identity.default.getUser === "function") {
+    return identity.default;
+  }
+  return identity;
+}
+
+async function resolvePool(getDatabase) {
+  if (typeof getDatabase !== "function") {
+    throw new HttpError(503, "Database service unavailable.");
+  }
+  const db = await getDatabase();
+  if (db?.pool && typeof db.pool.query === "function") {
+    return db.pool;
+  }
+  if (typeof db?.query === "function") {
+    return db;
+  }
+  throw new HttpError(503, "Database service unavailable.");
+}
+
+function sanitizeUser(user) {
+  if (!user || typeof user !== "object" || typeof user.id !== "string" || !user.id.trim()) {
+    return null;
+  }
+  return {
+    id: user.id,
+    email: typeof user.email === "string" ? user.email : "",
+  };
+}
+
+function hasExactSameOrigin(request) {
+  const origin = request.headers.get("origin");
+  if (!origin || origin === "null") {
+    return false;
+  }
+  let requestUrl;
+  let originUrl;
+  try {
+    requestUrl = new URL(request.url);
+    originUrl = new URL(origin);
+  } catch {
+    return false;
+  }
+  return originUrl.origin === requestUrl.origin && origin === requestUrl.origin;
+}
+
+function isJsonContentType(request) {
+  const contentType = request.headers.get("content-type");
+  if (!contentType) {
+    return false;
+  }
+  const mediaType = contentType.split(";", 1)[0].trim().toLowerCase();
+  return mediaType === "application/json";
+}
+
+async function readBoundedJsonObject(request, maxBytes) {
+  const declaredLength = request.headers.get("content-length");
+  if (declaredLength !== null) {
+    const trimmed = declaredLength.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new HttpError(400, "Invalid Content-Length header.");
+    }
+    if (Number(trimmed) > maxBytes) {
+      throw new HttpError(413, "Request body is too large.");
+    }
+  }
+
+  if (!request.body) {
+    throw new HttpError(400, "Request body is required.");
+  }
+
+  const reader = request.body.getReader();
+  const chunks = [];
+  let totalBytes = 0;
+
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) {
+        break;
+      }
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new HttpError(413, "Request body is too large.");
+        }
+        chunks.push(value);
+      }
+    }
+  } catch (err) {
+    if (err instanceof HttpError) {
+      throw err;
+    }
+    throw new HttpError(400, "Unable to read request body.");
+  }
+
+  if (totalBytes === 0) {
+    throw new HttpError(400, "Request body must be valid JSON.");
+  }
+
+  const merged = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+
+  let text;
+  try {
+    text = new TextDecoder("utf-8", { fatal: true }).decode(merged);
+  } catch {
+    throw new HttpError(400, "Request body must be valid UTF-8.");
+  }
+
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new HttpError(400, "Request body must be valid JSON.");
+  }
+
+  if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new HttpError(400, "Request body must be a JSON object.");
+  }
+
+  return parsed;
+}
+
+function requireWriteGuards(request) {
+  if (!hasExactSameOrigin(request)) {
+    throw new HttpError(403, "Cross-origin request rejected.");
+  }
+  if (!isJsonContentType(request)) {
+    throw new HttpError(415, "Content-Type must be application/json.");
+  }
+}
+
+function validateEmail(value) {
+  if (typeof value !== "string") {
+    throw new HttpError(400, "A valid email address is required.");
+  }
+  const email = value.trim();
+  if (!email || email.length > MAX_EMAIL_LENGTH || !email.includes("@")) {
+    throw new HttpError(400, "A valid email address is required.");
+  }
+  return email;
+}
+
+function validatePassword(value) {
+  if (typeof value !== "string" || value.length < 1 || value.length > MAX_PASSWORD_LENGTH) {
+    throw new HttpError(400, "A valid password is required.");
+  }
+  return value;
+}
+
+function validateDocumentId(value) {
+  if (typeof value !== "string" || !DOCUMENT_ID_RE.test(value)) {
+    throw new HttpError(400, "Invalid document id.");
+  }
+  return value;
+}
+
+function validateDocumentPayload(body) {
+  const id = validateDocumentId(body.id);
+
+  if (
+    typeof body.title !== "string" ||
+    body.title.length < 1 ||
+    body.title.length > MAX_TITLE_LENGTH ||
+    body.title.trim().length < 1
+  ) {
+    throw new HttpError(400, "Title must be 1 to 200 non-empty characters.");
+  }
+
+  if (typeof body.text !== "string" || body.text.length > MAX_TEXT_LENGTH) {
+    throw new HttpError(400, "Text must be a string up to 100000 characters.");
+  }
+
+  if (!Array.isArray(body.tags) || body.tags.length > MAX_TAGS) {
+    throw new HttpError(400, "Tags must be an array of at most 20 items.");
+  }
+
+  const tags = [];
+  for (const tag of body.tags) {
+    if (
+      typeof tag !== "string" ||
+      tag.length < 1 ||
+      tag.length > MAX_TAG_LENGTH ||
+      tag.trim().length < 1
+    ) {
+      throw new HttpError(400, "Each tag must be a non-empty string of at most 60 characters.");
+    }
+    tags.push(tag);
+  }
+
+  if (
+    typeof body.baseRevision !== "number" ||
+    !Number.isSafeInteger(body.baseRevision) ||
+    body.baseRevision < 0
+  ) {
+    throw new HttpError(400, "baseRevision must be a non-negative safe integer.");
+  }
+
+  if (
+    typeof body.mutationId !== "string" ||
+    body.mutationId.length < 1 ||
+    body.mutationId.length > MAX_MUTATION_ID_LENGTH ||
+    body.mutationId.trim().length < 1
+  ) {
+    throw new HttpError(400, "mutationId must be a non-empty string.");
+  }
+
+  return {
+    id,
+    title: body.title,
+    text: body.text,
+    tags,
+    baseRevision: body.baseRevision,
+    mutationId: body.mutationId,
+  };
+}
+
+function computeInputFingerprint({ id, title, text, tags, baseRevision }) {
+  const canonical = JSON.stringify({ id, title, text, tags, baseRevision });
+  return createHash("sha256").update(canonical, "utf8").digest("hex");
+}
+
+function normalizeTagsOutput(rawTags) {
+  if (Array.isArray(rawTags)) {
+    return rawTags;
+  }
+  if (typeof rawTags === "string") {
+    try {
+      const parsed = JSON.parse(rawTags);
+      if (Array.isArray(parsed)) {
+        return parsed;
+      }
+    } catch {
+      return [];
+    }
+  }
+  return [];
+}
+
+function formatDocumentRow(row) {
+  return {
+    id: row.document_id,
+    title: row.title,
+    text: row.body,
+    tags: normalizeTagsOutput(row.tags),
+    revision: Number(row.revision),
+  };
+}
+
+async function getAuthenticatedUser(identity, request) {
+  if (!identity || typeof identity.getUser !== "function") {
+    throw new HttpError(503, "Authentication service unavailable.");
+  }
+  let rawUser;
+  try {
+    rawUser = await identity.getUser(request);
+  } catch {
+    throw new HttpError(503, "Authentication service unavailable.");
+  }
+  return sanitizeUser(rawUser);
+}
+
+async function verifySessionOrigin(identity, request) {
+  if (!identity || typeof identity.verifyRequestOrigin !== "function") {
+    throw new HttpError(503, "Authentication service unavailable.");
+  }
+  let allowed;
+  try {
+    allowed = await identity.verifyRequestOrigin(request);
+  } catch {
+    throw new HttpError(403, "Cross-origin request rejected.");
+  }
+  if (allowed === false) {
+    throw new HttpError(403, "Cross-origin request rejected.");
+  }
+}
+
+async function handleSession(request, identity) {
+  if (request.method === "GET") {
+    const user = await getAuthenticatedUser(identity, request);
+    return jsonResponse(200, { user });
+  }
+
+  if (request.method === "POST") {
+    requireWriteGuards(request);
+    await verifySessionOrigin(identity, request);
+    const body = await readBoundedJsonObject(request, MAX_SESSION_BYTES);
+    const action = body.action;
+
+    if (action === "signup") {
+      const email = validateEmail(body.email);
+      const password = validatePassword(body.password);
+      if (typeof identity.signup !== "function") {
+        throw new HttpError(503, "Authentication service unavailable.");
+      }
+      try {
+        await identity.signup(email, password);
+      } catch {
+        return jsonResponse(503, { error: "Unable to process signup request." });
+      }
+      return jsonResponse(202, {
+        message: "Check your email for a confirmation link to finish creating your account.",
+      });
+    }
+
+    if (action === "login") {
+      const email = validateEmail(body.email);
+      const password = validatePassword(body.password);
+      if (typeof identity.login !== "function") {
+        throw new HttpError(503, "Authentication service unavailable.");
+      }
+      let result;
+      try {
+        result = await identity.login(email, password);
+      } catch {
+        return jsonResponse(401, { error: "Invalid email or password." });
+      }
+      const user = sanitizeUser(result?.user ?? result);
+      if (!user) {
+        return jsonResponse(401, { error: "Invalid email or password." });
+      }
+      return jsonResponse(200, { user });
+    }
+
+    if (action === "logout") {
+      if (typeof identity.logout !== "function") {
+        throw new HttpError(503, "Authentication service unavailable.");
+      }
+      try {
+        await identity.logout(request);
+      } catch {
+        return jsonResponse(503, { error: "Unable to process logout request." });
+      }
+      return jsonResponse(200, { user: null });
+    }
+
+    throw new HttpError(400, "Invalid session action.");
+  }
+
+  throw new HttpError(405, "Method not allowed.", { allow: "GET, POST" });
+}
+
+async function handleDocuments(request, url, identity, getDatabase) {
+  if (request.method !== "GET" && request.method !== "PUT") {
+    throw new HttpError(405, "Method not allowed.", { allow: "GET, PUT" });
+  }
+
+  const user = await getAuthenticatedUser(identity, request);
+  if (!user) {
+    throw new HttpError(401, "Authentication required.");
+  }
+
+  const accountId = user.id;
+
+  if (request.method === "GET") {
+    const keys = [...url.searchParams.keys()];
+    if (keys.length === 0) {
+      const pool = await resolvePool(getDatabase);
+      let result;
+      try {
+        result = await pool.query(LIST_DOCUMENTS_SQL, [accountId]);
+      } catch {
+        throw new HttpError(503, "Database service unavailable.");
+      }
+      const documents = (result?.rows ?? []).map((row) => ({
+        id: row.document_id,
+        title: row.title,
+        revision: Number(row.revision),
+      }));
+      return jsonResponse(200, { documents });
+    }
+
+    if (keys.length !== 1 || keys[0] !== "id") {
+      throw new HttpError(400, "Unsupported query parameter.");
+    }
+
+    const documentId = validateDocumentId(url.searchParams.get("id"));
+    const pool = await resolvePool(getDatabase);
+    let result;
+    try {
+      result = await pool.query(GET_DOCUMENT_SQL, [accountId, documentId]);
+    } catch {
+      throw new HttpError(503, "Database service unavailable.");
+    }
+    const row = result?.rows?.[0];
+    if (!row) {
+      throw new HttpError(404, "Document not found.");
+    }
+    return jsonResponse(200, { document: formatDocumentRow(row) });
+  }
+
+  requireWriteGuards(request);
+  const body = await readBoundedJsonObject(request, MAX_DOCUMENT_BYTES);
+  const validated = validateDocumentPayload(body);
+  const fingerprint = computeInputFingerprint(validated);
+  const pool = await resolvePool(getDatabase);
+
+  let insertResult;
+  try {
+    insertResult = await pool.query(INSERT_DOCUMENT_REVISION_SQL, [
+      accountId,
+      validated.id,
+      validated.title,
+      validated.text,
+      JSON.stringify(validated.tags),
+      validated.baseRevision,
+      validated.mutationId,
+      fingerprint,
+    ]);
+  } catch {
+    throw new HttpError(503, "Database service unavailable.");
+  }
+
+  if (insertResult?.rows?.length > 0) {
+    return jsonResponse(200, {
+      document: formatDocumentRow(insertResult.rows[0]),
+    });
+  }
+
+  let receiptResult;
+  try {
+    receiptResult = await pool.query(SELECT_MUTATION_RECEIPT_SQL, [
+      accountId,
+      validated.mutationId,
+    ]);
+  } catch {
+    throw new HttpError(503, "Database service unavailable.");
+  }
+
+  const receipt = receiptResult?.rows?.[0];
+  if (receipt) {
+    if (receipt.input_fingerprint === fingerprint) {
+      return jsonResponse(200, {
+        document: formatDocumentRow(receipt),
+      });
+    }
+    throw new HttpError(409, "Mutation ID was already used with different input.");
+  }
+
+  throw new HttpError(409, "Document revision conflict.");
+}
+
+export function createHandler({ identity = defaultIdentity, getDatabase = defaultGetDatabase } = {}) {
+  const resolvedIdentity = resolveIdentity(identity);
+
+  return async function reciterSyncHandler(request) {
+    try {
+      let url;
+      try {
+        url = new URL(request.url);
+      } catch {
+        return jsonResponse(400, { error: "Invalid request URL." });
+      }
+
+      if (url.pathname === SESSION_PATH) {
+        return await handleSession(request, resolvedIdentity);
+      }
+
+      if (url.pathname === DOCUMENTS_PATH) {
+        return await handleDocuments(request, url, resolvedIdentity, getDatabase);
+      }
+
+      return jsonResponse(404, { error: "Not found." });
+    } catch (err) {
+      if (err instanceof HttpError) {
+        return jsonResponse(err.status, { error: err.message }, err.extraHeaders);
+      }
+      return jsonResponse(500, { error: "Internal server error." });
+    }
+  };
+}
+
+export default createHandler();
