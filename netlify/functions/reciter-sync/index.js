@@ -493,6 +493,10 @@ async function handleDocuments(request, url, identity, getDatabase) {
   }
 
   const accountId = user.id;
+  const expectedAccountId = request.headers.get("x-reciter-account");
+  if (expectedAccountId !== null && expectedAccountId !== accountId) {
+    throw new HttpError(401, "Account changed. Sign in again.");
+  }
 
   if (request.method === "GET") {
     const keys = [...url.searchParams.keys()];

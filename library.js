@@ -364,6 +364,12 @@
         const key = syncMetaKey(accountId, remoteDoc.id);
         const existing = await this.db.documents.get(remoteDoc.id);
         const syncMeta = (await this.db.meta.get(key))?.value || null;
+        if (Number.isSafeInteger(syncMeta?.serverRevision) && remoteDoc.revision < syncMeta.serverRevision) {
+          return {
+            status: 'conflict',
+            reason: 'A newer cloud revision is already recorded for this document.',
+          };
+        }
         const tags = normalizeTags(remoteDoc.tags || []);
         if (!existing) {
           const now = Date.now();

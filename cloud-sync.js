@@ -185,6 +185,7 @@
 
     function setSignedOut(message, isError = false) {
       sessionEpoch++;
+      busy = false;
       currentUser = null;
       cloudDocs = [];
       renderAuth();
@@ -380,7 +381,10 @@
       setBusy(true);
       setStatus('Refreshing cloud documents…');
       try {
-        const res = await requestJson(DOCUMENTS_URL, { method: 'GET' });
+        const res = await requestJson(DOCUMENTS_URL, {
+          method: 'GET',
+          headers: { 'X-Reciter-Account': accountId },
+        });
         if (!isCurrent(epoch, accountId)) return;
         if (res.status === 401) {
           handleUnauthorized();
@@ -424,7 +428,10 @@
         setStatus('Uploading selected document…');
         const res = await requestJson(DOCUMENTS_URL, {
           method: 'PUT',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Reciter-Account': accountId,
+          },
           body: JSON.stringify({
             id: snapshot.id,
             title: snapshot.title,
@@ -486,7 +493,10 @@
       setBusy(true);
       setStatus('Downloading cloud document…');
       try {
-        const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), { method: 'GET' });
+        const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
+          method: 'GET',
+          headers: { 'X-Reciter-Account': accountId },
+        });
         if (!isCurrent(epoch, accountId)) return;
         if (res.status === 401) {
           handleUnauthorized();
