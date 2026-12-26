@@ -56,6 +56,36 @@
           <div class="controls"><button id="apply-import">Apply import</button><button id="cancel-import">Cancel</button></div>
         </div>
       </details>
+      <details id="cloud-sync-panel">
+        <summary>Cloud sync</summary>
+        <p class="hint">Optionally sync one selected ordinary document at a time. Daily learning package topics stay on this device. Downloaded copies remain in this browser after you sign out.</p>
+        <p id="cloud-sync-account" class="hint">Signed out</p>
+        <p id="cloud-sync-status" class="hint" role="status" aria-live="polite">Open this panel to check your cloud session.</p>
+        <div id="cloud-auth-fields">
+          <label for="cloud-email">Email</label>
+          <input id="cloud-email" type="email" autocomplete="email" placeholder="you@example.com">
+          <label for="cloud-password">Password</label>
+          <input id="cloud-password" type="password" autocomplete="current-password" placeholder="Password">
+          <div class="controls">
+            <button id="cloud-signup" type="button">Sign up</button>
+            <button id="cloud-login" type="button">Log in</button>
+          </div>
+        </div>
+        <div id="cloud-signed-in-controls" hidden>
+          <div class="controls">
+            <button id="cloud-signout" type="button">Sign out</button>
+            <button id="cloud-upload" type="button">Upload selected document</button>
+            <button id="cloud-refresh" type="button">Refresh cloud documents</button>
+          </div>
+          <label for="cloud-document-select">Cloud document</label>
+          <select id="cloud-document-select" disabled>
+            <option value="">No cloud documents loaded</option>
+          </select>
+          <div class="controls">
+            <button id="cloud-download" type="button" disabled>Download selected cloud document</button>
+          </div>
+        </div>
+      </details>
     </section>
     <section id="material-section" aria-labelledby="material-heading">
       <h2 id="material-heading">Your document</h2>
@@ -121,6 +151,6 @@ Choose a short passage you want to learn today. Listen once for the main idea, t
     }, true);
   </script>
   <script src="dexie.js?v=4.4.6-diag2" data-source-fingerprint="275222:d069eb69"></script><script src="learning.js?v=1"></script><script src="library.js?v=4"></script><script src="library-ui.js?v=4"></script>
-  <script src="speech.js?v=4"></script><script src="edge-speech.js?v=3"></script><script src="package-ui.js?v=2"></script><script src="app.js?v=6"></script>
+  <script src="speech.js?v=4"></script><script src="edge-speech.js?v=3"></script><script src="package-ui.js?v=2"></script><script src="cloud-sync.js?v=1"></script><script src="app.js?v=6"></script>
 </body>
 </html>

@@ -125,6 +125,7 @@
       libraryLoading = false; render();
       if (editor && window.ReciterPackages) learningUI = await ReciterPackages.mount({ editor, player, play,
         unlock: () => { if ($('source').value === 'gemini') engine.unlock(); } });
+      if (window.ReciterCloudSync) ReciterCloudSync.mount({ editor });
     })
     .catch(error => { if (document) $('package-status').textContent = 'Packages could not start: ' + error.message; })
     .finally(() => { libraryLoading = false; render(); });

@@ -97,6 +97,9 @@
   function libraryToken(documents, generation) {
     return JSON.stringify([generation, documents.map(doc => [doc.id, doc.revision]).sort((a, b) => a[0].localeCompare(b[0]))]);
   }
+  function syncMetaKey(accountId, docId) {
+    return 'cloud-sync:v1:' + encodeURIComponent(accountId) + ':' + encodeURIComponent(docId);
+  }
   class LibraryStore {
     constructor(Dexie, name = 'reciter-library', options) {
       this.db = new Dexie(name, options);
@@ -303,6 +306,114 @@
         return { documents, selectedId };
       });
     }
+    async prepareCloudUpload(accountId, snapshot, makeFingerprint) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const current = await this.db.documents.get(snapshot.id);
+        if (!current || current.trashedAt || current.learning || current.revision !== snapshot.revision) throw conflict();
+        const key = syncMetaKey(accountId, snapshot.id);
+        const existing = (await this.db.meta.get(key))?.value || {};
+        const serverRevision = Number.isSafeInteger(existing.serverRevision) && existing.serverRevision >= 0 ? existing.serverRevision : 0;
+        const baseRevision = serverRevision;
+        const payloadFingerprint = makeFingerprint(snapshot, baseRevision);
+        const pending = existing.pending;
+        const reuse = pending
+          && typeof pending.mutationId === 'string' && pending.mutationId.trim()
+          && pending.localRevision === snapshot.revision
+          && pending.baseRevision === baseRevision
+          && pending.payloadFingerprint === payloadFingerprint;
+        const mutationId = reuse ? pending.mutationId : newId();
+        await this.db.meta.put({
+          key,
+          value: {
+            serverRevision,
+            localRevision: Number.isSafeInteger(existing.localRevision) ? existing.localRevision : null,
+            pending: {
+              mutationId,
+              baseRevision,
+              localRevision: snapshot.revision,
+              payloadFingerprint,
+            },
+          },
+        });
+        return { baseRevision, mutationId };
+      });
+    }
+    async finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
+      return this.db.transaction('rw', this.db.meta, async () => {
+        await this.assertGeneration();
+        const key = syncMetaKey(accountId, docId);
+        const existing = (await this.db.meta.get(key))?.value || {};
+        const currentServerRevision = Number.isSafeInteger(existing.serverRevision) ? existing.serverRevision : 0;
+        const nextServerRevision = Math.max(currentServerRevision, serverRevision);
+        const pending = existing.pending && existing.pending.mutationId === mutationId ? null : (existing.pending || null);
+        const nextLocalRevision = serverRevision >= currentServerRevision ? localRevision : (existing.localRevision ?? null);
+        await this.db.meta.put({
+          key,
+          value: {
+            serverRevision: nextServerRevision,
+            localRevision: nextLocalRevision,
+            pending,
+          },
+        });
+      });
+    }
+    async applyCloudDownload(accountId, remoteDoc) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const key = syncMetaKey(accountId, remoteDoc.id);
+        const existing = await this.db.documents.get(remoteDoc.id);
+        const syncMeta = (await this.db.meta.get(key))?.value || null;
+        const tags = normalizeTags(remoteDoc.tags || []);
+        if (!existing) {
+          const now = Date.now();
+          const list = await this.list();
+          const doc = {
+            id: remoteDoc.id,
+            title: remoteDoc.title,
+            text: remoteDoc.text,
+            color: colorFor(list),
+            createdAt: now,
+            updatedAt: now,
+            revision: 1,
+            tags,
+            trashedAt: null,
+          };
+          await this.db.documents.add(doc);
+          await this.db.meta.put({ key: 'selected', value: doc.id });
+          await this.db.meta.put({
+            key,
+            value: { serverRevision: remoteDoc.revision, localRevision: doc.revision, pending: null },
+          });
+          return { status: 'created', documents: await this.list(), selectedId: doc.id, document: doc };
+        }
+        if (existing.trashedAt || existing.learning || !syncMeta || syncMeta.localRevision !== existing.revision) {
+          return {
+            status: 'conflict',
+            reason: existing.trashedAt
+              ? 'A matching local document is in Trash.'
+              : existing.learning
+                ? 'A matching local document is a managed learning package topic.'
+                : 'The local copy has unsynced changes or was not previously synced with this account.',
+          };
+        }
+        const doc = {
+          ...existing,
+          title: remoteDoc.title,
+          text: remoteDoc.text,
+          tags,
+          updatedAt: Date.now(),
+          revision: existing.revision + 1,
+        };
+        await this.db.documents.put(doc);
+        await this.db.meta.put({ key: 'selected', value: doc.id });
+        await this.db.meta.put({
+          key,
+          value: { serverRevision: remoteDoc.revision, localRevision: doc.revision, pending: null },
+        });
+        return { status: 'updated', documents: await this.list(), selectedId: doc.id, document: doc };
+      });
+    }
   }
   // Serialize saves and navigation. A failed save leaves the draft in memory.
   learning?.install(LibraryStore, newId);
@@ -400,6 +511,40 @@
       } catch (error) {
         this.state = 'error'; this.error = error; return false;
       } finally { this.busy = false; this.emit(); }
+    }
+    prepareCloudUpload(accountId, validateSnapshot, makeFingerprint) {
+      return this.transfer(async () => {
+        const active = this.active;
+        if (!active) throw new Error('Select a document before uploading.');
+        if (active.trashedAt) throw new Error('Restore this document from Trash before uploading.');
+        if (active.learning) throw new Error('Daily learning package topics cannot be uploaded.');
+        const snapshot = {
+          id: active.id,
+          title: active.title,
+          text: active.text,
+          tags: normalizeTags(active.tags || []),
+          revision: active.revision,
+        };
+        validateSnapshot(snapshot);
+        const prepared = await this.store.prepareCloudUpload(accountId, snapshot, makeFingerprint);
+        return { ...prepared, snapshot };
+      });
+    }
+    finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
+      return this.store.finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId);
+    }
+    applyCloudDownload(accountId, remoteDoc) {
+      return this.transfer(async () => {
+        const result = await this.store.applyCloudDownload(accountId, remoteDoc);
+        if (result.status === 'created' || result.status === 'updated') {
+          this.documents = result.documents;
+          const active = this.documents.find(doc => doc.id === result.selectedId);
+          this.active = active ? { ...active } : null;
+          this.editVersion = this.savedVersion = 0; this.loadVersion++;
+          this.state = 'saved'; this.error = null;
+        }
+        return result;
+      });
     }
   }
   const api = { COLORS, normalizeTags, visibleDocuments, MAX_BACKUP_BYTES, validateBackup, parseBackup, LibraryStore, LibraryEditor, newId };

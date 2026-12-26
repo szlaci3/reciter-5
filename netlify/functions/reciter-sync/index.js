@@ -20,6 +20,7 @@ const MAX_TAG_LENGTH = 60;
 const MAX_MUTATION_ID_LENGTH = 128;
 const MAX_EMAIL_LENGTH = 254;
 const MAX_PASSWORD_LENGTH = 1024;
+const MAX_CONFIRMATION_TOKEN_LENGTH = 4096;
 
 const BASE_HEADERS = {
   "content-type": "application/json; charset=utf-8",
@@ -260,6 +261,18 @@ function validatePassword(value) {
   return value;
 }
 
+function validateConfirmationToken(value) {
+  if (
+    typeof value !== "string" ||
+    value.length < 1 ||
+    value.length > MAX_CONFIRMATION_TOKEN_LENGTH ||
+    value.trim().length < 1
+  ) {
+    throw new HttpError(400, "A valid confirmation token is required.");
+  }
+  return value.trim();
+}
+
 function validateDocumentId(value) {
   if (typeof value !== "string" || !DOCUMENT_ID_RE.test(value)) {
     throw new HttpError(400, "Invalid document id.");
@@ -444,6 +457,23 @@ async function handleSession(request, identity) {
         return jsonResponse(503, { error: "Unable to process logout request." });
       }
       return jsonResponse(200, { user: null });
+    }
+
+    if (action === "confirm") {
+      const token = validateConfirmationToken(body.token);
+      if (typeof identity.confirmEmail !== "function") {
+        throw new HttpError(503, "Authentication service unavailable.");
+      }
+      let result;
+      try {
+        result = await identity.confirmEmail(token);
+      } catch {
+        return jsonResponse(400, {
+          error: "This confirmation link is invalid or has expired.",
+        });
+      }
+      const user = sanitizeUser(result?.user ?? result);
+      return jsonResponse(200, { user });
     }
 
     throw new HttpError(400, "Invalid session action.");
