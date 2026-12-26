@@ -9,6 +9,8 @@
     "smoke:gemini": "node smoke-gemini.cjs"
   },
   "dependencies": {
+    "@netlify/database": "2.0.6",
+    "@netlify/identity": "2.0.1",
     "dexie": "4.4.6",
     "ws": "^8.23.4"
   },
