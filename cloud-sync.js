@@ -255,7 +255,9 @@
         if (!res.ok) {
           currentUser = null;
           cloudDocs = [];
-          setStatus('This confirmation link is invalid or has expired. Please try signing up again.', true);
+          setStatus(res.status === 400
+            ? 'This confirmation link is invalid or has expired. Please try signing up again.'
+            : 'Could not verify this confirmation link right now. Please reopen the link and try again later.', true);
           return;
         }
         const user = sanitizeUser(res.data?.user);

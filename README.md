@@ -6,7 +6,7 @@ Reciter runs on Netlify with Device voice and Gemini TTS (Gemini 4 Live). Edge T
 
 ## Deploy to Netlify
 
-Connect this repository to a Netlify site. The committed netlify.toml builds with Node 22 and `npm run build`, publishes `dist/`, and deploys the two synchronous functions under `netlify/functions`. Use a deploy preview for acceptance testing.
+Connect this repository to a Netlify site. The committed netlify.toml builds with Node 22 and `npm run build`, publishes `dist/`, and deploys the synchronous functions under `netlify/functions`. Use a deploy preview for acceptance testing.
 
 Set `GEMINI_API_KEY` as a secret environment variable in Netlify's **Functions** scope and appropriate deploy context (Deploy Previews for acceptance, Production after approval). Use a Google project with access to `gemini-4-live`. Do not expose it through build-time frontend variables or source control. Device voice remains available without the key. A readiness check confirms configuration; only successful synthesis verifies provider credentials, access and quota.
 
@@ -44,7 +44,7 @@ Database version 2 adds tags and Trash metadata to existing records without repl
 
 The previous saved text becomes the first document once, without removing its original local-storage copy. If no saved text exists, the initial welcome text becomes the first document. Database saves are serialized; switching documents waits for pending edits to save. Save failures retain the visible draft and block switching, with a **Retry** action. Conflicting edits from another tab are not overwritten silently: copy the draft before reloading. If IndexedDB is unavailable at startup, the previous text remains available for listening, but the page explicitly reports that editing will not be saved.
 
-The library belongs to this browser profile and website origin (scheme, address, and port). It does not sync to another device or follow a move to a different site origin. Clearing browser data, browser storage eviction, or ending a private-browsing session can remove it. Use Export database to keep a separate backup and Import/Add to transfer it to another browser or device. Offline page loading is not supported.
+The library belongs to this browser profile and website origin (scheme, address, and port). Use Cloud sync to transfer individual selected documents between devices. Use Export database and Import/Add to transfer or back up the full library. Clearing browser data, browser storage eviction, or ending a private-browsing session can remove the local library. Offline page loading is not supported.
 
 ## Backup and transfer
 
@@ -88,10 +88,33 @@ Reciter includes an explicit **Cloud sync** panel (`cloud-sync.js`) backed by th
 - **What stays on this device**: Daily learning package topics, Trash documents, identity colors, timestamps, voice preferences, audio, listening progress, database backups, and per-account sync metadata (retained across sign-out for future reconnection). Downloaded copies remain in this browser after you sign out.
 - **Conflict handling**: Sync metadata is stored per opaque account ID and document ID in Dexie `meta`, separating server revision from local revision and persisting a stable `mutationId` before sending. Stale uploads (`409`) leave both copies untouched. Explicit downloads create a new local copy if no matching ID exists, and replace an existing copy only when its local revision matches the last synced revision for that account; otherwise both copies are kept.
 - **Email confirmation**: Netlify signup confirmation links return `#confirmation_token=...`. On page load, `cloud-sync.js` removes that token from the URL before sending a bounded same-origin `POST /api/reciter/session` with `{action:'confirm', token}` and never keeps the token in storage, logs, or UI text.
-- **Schema migration**: `netlify/database/migrations/20261226130000_reciter_sync.txt` defines the immutable revision table `reciter_sync_documents` with primary key `(account_id, document_id, revision)` and unique `(account_id, mutation_id)`. Deployment tooling renames this file to `.sql` before building.
-- **Runtime requirements**: Preinstalled `@netlify/identity` and `@netlify/database` services. No local auth or cookie replacement is included, and no automatic provisioning or background sync is performed.
-- **`/api/reciter/session`**: `GET` returns `200 {user:null}` or `200 {user:{id,email}}`. `POST` accepts `{action:'signup'|'login'|'logout'|'confirm', email?, password?, token?}` with exact same-origin JSON, `verifyRequestOrigin`, and bounded body size. Signup returns `202` with a generic confirmation-email instruction; login returns `200 {user:{id,email}}`; logout returns `200 {user:null}`; confirm calls `identity.confirmEmail(token)` and returns `200 {user}` or `400` for invalid/expired links.
+- **Schema migration**: Apply `netlify/database/migrations/20261226130000_reciter_sync.sql` manually to the target Neon database. It defines the immutable revision table `reciter_sync_documents` with primary key `(account_id, document_id, revision)` and unique `(account_id, mutation_id)`.
+- **Runtime requirements**: Netlify Identity provides authentication. The sync function reads `RECITER_DATABASE_URL` at runtime and queries Neon over HTTPS. When the database is unconfigured or unavailable, signed-in document requests return `503`. Local editing and Identity session requests can still work.
+- **`/api/reciter/session`**: `GET` returns `200 {user:null}` or `200 {user:{id,email}}`. `POST` accepts `{action:'signup'|'login'|'logout'|'confirm', email?, password?, token?}` with exact same-origin JSON, `verifyRequestOrigin`, and bounded body size. Signup returns `202` with a confirmation-email instruction. Login returns `200 {user:{id,email}}` and logout returns `200 {user:null}`. Confirmation verifies the signup token with Netlify Identity and returns `200 {user:null}` so the user can log in. Invalid or expired links return `400`.
 - **`/api/reciter/documents`**: Requires an authenticated Identity session (`401` when signed out) and scopes every query by verified `user.id`. `GET` with no query returns `{documents:[{id,title,revision}]}` in stable order; `GET ?id=...` returns `{document:{id,title,text,tags,revision}}` or `404`. `PUT` requires exact same-origin JSON and validated `{id,title,text,tags,baseRevision,mutationId}`, performing an atomic conditional insert (`baseRevision=0` creates revision `1`). Identical `(mutationId, input)` replays return the original revision; stale revisions or reused `mutationId` with different input return `409`.
+
+### Configure a sync deploy preview
+
+1. In Netlify, check **Usage & billing → Billing details → Plan**. Keep Free Legacy. Confirm with Netlify Support that this site's Legacy Identity service level costs $0 and includes email/password registration, confirmation email delivery and server-side user verification for the Deploy Preview. Once confirmed, enable Identity on the test site, select **Identity → Registration → Registration preferences → Open**, and keep email autoconfirm off. Identity supplies its runtime settings automatically. [Legacy pricing](https://docs.netlify.com/manage/billing/billing-for-legacy-plans/legacy-pricing-plans/) · [Identity service levels](https://docs.netlify.com/manage/security/secure-access-to-sites/identity/plans-and-pricing/) · [Registration settings](https://docs.netlify.com/manage/security/secure-access-to-sites/identity/registration-login/)
+2. After confirming the Neon organization is on the **Free** plan, create a dedicated preview project and use its `neondb` database. Apply the `.sql` migration above as the database owner using Neon's SQL Editor. In an owner `psql` session on that same database, create the restricted runtime role below. Set its password with `\password` using a unique, long, randomly generated URL-safe password from a password manager. [Neon plans](https://neon.com/docs/introduction/plans) · [SQL Editor](https://neon.com/docs/get-started/query-with-neon-sql-editor) · [Postgres roles on Neon](https://neon.com/docs/reference/compatibility)
+
+   ```sh
+   psql -X -W 'host=<Neon-host> dbname=neondb user=<owner-role> sslmode=require'
+   ```
+
+   ```sql
+   CREATE ROLE reciter_sync_runtime LOGIN;
+   GRANT CONNECT ON DATABASE neondb TO reciter_sync_runtime;
+   GRANT USAGE ON SCHEMA public TO reciter_sync_runtime;
+   GRANT SELECT, INSERT ON TABLE public.reciter_sync_documents TO reciter_sync_runtime;
+   ```
+
+   ```text
+   \password reciter_sync_runtime
+   ```
+
+3. In the Netlify project, open **Project configuration → Environment variables → Add a variable**. Set `RECITER_DATABASE_URL` to `postgresql://reciter_sync_runtime:<password>@<Neon-host>/neondb?sslmode=require`, using the host from Neon's **Connect** dialog. Mark it secret where offered. Use a value for the specific preview branch (or **Deploy Previews** when testing on a dedicated project), with no Production value. Use **Functions** scope where available. Legacy interfaces may offer only all scopes, so build only trusted code for that context. Enter the URL in Netlify and keep it out of Git, build output, and chat. `GEMINI_API_KEY` is optional for this sync test. [Deploy contexts and secrets](https://docs.netlify.com/build/environment-variables/overview/) · [Functions environment variables](https://docs.netlify.com/build/functions/environment-variables/) · [Neon connection strings](https://neon.com/docs/serverless/serverless-driver)
+4. Create or redeploy the Git-based Deploy Preview for the exact candidate commit. In two clean browser profiles, use the same preview URL. Confirm signup using a test inbox, log in, upload one synthetic document, and download it on the second profile. Confirm title, text, and tags match. If the email link contains `#confirmation_token=…` but targets the primary site, use the same fragment at the verified preview URL in your browser. Keep the link private. Sign in with a second test account and confirm its cloud list is empty. Record the first document request after Neon has idled and a second request on the warm compute. [Deploy Previews](https://docs.netlify.com/deploy/deploy-types/deploy-previews/) · [Neon scale to zero](https://neon.com/docs/introduction/scale-to-zero)
 - **Caching and errors**: All responses use `Cache-Control: no-store`, bounded request reads, and sanitized error payloads without provider details, passwords, tokens, or stack traces.
 
 ## Acceptance testing

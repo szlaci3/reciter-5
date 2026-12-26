@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
-import * as defaultIdentity from "@netlify/identity";
-import { getDatabase as defaultGetDatabase } from "@netlify/database";
+import { neon } from "@neondatabase/serverless";
+import * as netlifyIdentity from "@netlify/identity";
 
 export const config = {
   path: ["/api/reciter/session", "/api/reciter/documents"],
@@ -91,6 +91,36 @@ class HttpError extends Error {
   }
 }
 
+async function confirmNetlifyEmail(token) {
+  const identityUrl = netlifyIdentity.getIdentityConfig()?.url;
+  if (!identityUrl) {
+    throw new HttpError(503, "Authentication service unavailable.");
+  }
+
+  let response;
+  try {
+    response = await fetch(`${identityUrl.replace(/\/$/, "")}/verify`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ type: "signup", token }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10000),
+    });
+  } catch {
+    throw new HttpError(503, "Authentication service unavailable.");
+  }
+
+  // Confirmation is followed by a separate login using Netlify's session API.
+  await response.body?.cancel().catch(() => {});
+  if (response.ok) return null;
+  if ([400, 401, 422].includes(response.status)) {
+    throw new HttpError(400, "This confirmation link is invalid or has expired.");
+  }
+  throw new HttpError(503, "Authentication service unavailable.");
+}
+
+const defaultIdentity = { ...netlifyIdentity, confirmEmail: confirmNetlifyEmail };
+
 function jsonResponse(status, payload, extraHeaders = null) {
   const headers = new Headers(BASE_HEADERS);
   if (extraHeaders) {
@@ -99,6 +129,14 @@ function jsonResponse(status, payload, extraHeaders = null) {
     }
   }
   return new Response(JSON.stringify(payload), { status, headers });
+}
+
+function getNeonDatabase() {
+  const connectionString = process.env.RECITER_DATABASE_URL?.trim();
+  if (!connectionString) {
+    return null;
+  }
+  return neon(connectionString, { fullResults: true });
 }
 
 function resolveIdentity(identity) {
@@ -115,7 +153,12 @@ async function resolvePool(getDatabase) {
   if (typeof getDatabase !== "function") {
     throw new HttpError(503, "Database service unavailable.");
   }
-  const db = await getDatabase();
+  let db;
+  try {
+    db = await getDatabase();
+  } catch {
+    throw new HttpError(503, "Database service unavailable.");
+  }
   if (db?.pool && typeof db.pool.query === "function") {
     return db.pool;
   }
@@ -467,7 +510,8 @@ async function handleSession(request, identity) {
       let result;
       try {
         result = await identity.confirmEmail(token);
-      } catch {
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
         return jsonResponse(400, {
           error: "This confirmation link is invalid or has expired.",
         });
@@ -586,7 +630,7 @@ async function handleDocuments(request, url, identity, getDatabase) {
   throw new HttpError(409, "Document revision conflict.");
 }
 
-export function createHandler({ identity = defaultIdentity, getDatabase = defaultGetDatabase } = {}) {
+export function createHandler({ identity = defaultIdentity, getDatabase = getNeonDatabase } = {}) {
   const resolvedIdentity = resolveIdentity(identity);
 
   return async function reciterSyncHandler(request) {
