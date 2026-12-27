@@ -286,23 +286,40 @@
       renderCloudDocuments();
     }
 
-    function setSignedOut(message, isError = false) {
-      sessionEpoch++;
+    function clearAccount() {
       clearAutoSyncTimer();
       deferredRemote = null;
       activeSyncMeta = null;
       activeMetaAccountId = null;
       activeMetaDocId = null;
-      autoSyncQueued = false;
-      busy = false;
+      metaLoadEpoch++;
+      autoSyncQueued = autoSyncInFlight = false;
       currentUser = null;
       cloudDocs = [];
+      emailInput.value = passwordInput.value = '';
       renderAuth();
-      if (message) setStatus(message, isError);
     }
 
-    function handleUnauthorized() {
-      setSignedOut('Your session expired or you are signed out. Downloaded copies remain in this browser.', true);
+    async function activate(user, epoch) {
+      clearAccount();
+      await editor?.changeAccount?.(user?.id ?? null);
+      if (epoch !== sessionEpoch) return;
+      currentUser = user;
+      renderAuth();
+      if (user) await refreshDocuments(true);
+    }
+
+    async function handleUnauthorized() {
+      const epoch = ++sessionEpoch;
+      setBusy(true);
+      try {
+        await activate(null, epoch);
+        setStatus('Your session expired. Sign in to reopen your documents.', true);
+      } catch (error) {
+        setStatus(error.message, true);
+      } finally {
+        if (epoch === sessionEpoch) setBusy(false);
+      }
     }
 
     function setBusy(next) {
@@ -623,6 +640,7 @@
         if (!isCurrent(epoch, accountId)) return;
         setStatus('Sync pending: ' + (error.message || 'Could not reach cloud service. Local edits are saved and will retry automatically.'), true);
       } finally {
+        if (epoch !== sessionEpoch) return;
         autoSyncInFlight = false;
         renderAutoSyncControls();
         if (autoSyncQueued && isCurrent(epoch, accountId) && editor?.active?.id === docId) {
@@ -641,19 +659,14 @@
         if (epoch !== sessionEpoch) return;
         sessionChecked = true;
         if (!res.ok) {
-          currentUser = null;
-          cloudDocs = [];
+          await activate(null, epoch);
           setStatus(res.data?.error || 'Could not check cloud session.', true);
           return;
         }
         const user = sanitizeUser(res.data?.user);
-        if (!currentUser || !user || currentUser.id !== user.id) {
-          cloudDocs = [];
-        }
-        currentUser = user;
-        setStatus(user
-          ? (editor ? 'Ready to upload or download a selected document.' : 'Local library is unavailable; cloud sync actions are disabled.')
-          : 'Sign up or log in to sync a selected document.');
+        await activate(user, epoch);
+        if (epoch !== sessionEpoch || user) return;
+        setStatus('Sign up or log in to sync a selected document.');
       } catch (error) {
         if (epoch !== sessionEpoch) return;
         setStatus(error.message, true);
@@ -690,19 +703,16 @@
         if (epoch !== sessionEpoch) return;
         sessionChecked = true;
         if (!res.ok) {
-          currentUser = null;
-          cloudDocs = [];
+          await activate(null, epoch);
           setStatus(res.status === 400
             ? 'This confirmation link is invalid or has expired. Please try signing up again.'
             : 'Could not verify this confirmation link right now. Please reopen the link and try again later.', true);
           return;
         }
         const user = sanitizeUser(res.data?.user);
-        currentUser = user;
-        cloudDocs = [];
-        setStatus(user
-          ? 'Email confirmed. You are now signed in.'
-          : 'Email confirmed. You can now log in with your email and password.');
+        await activate(user, epoch);
+        if (epoch !== sessionEpoch || user) return;
+        setStatus('Email confirmed. You can now log in with your email and password.');
       } catch {
         if (epoch !== sessionEpoch) return;
         setStatus('Could not verify this confirmation link right now. Please try again later.', true);
@@ -775,13 +785,9 @@
           setStatus('Login did not return a valid account.', true);
           return;
         }
-        currentUser = user;
         sessionChecked = true;
-        cloudDocs = [];
-        passwordInput.value = '';
-        setStatus(editor
-          ? 'Signed in. Choose Refresh cloud documents or Upload selected document.'
-          : 'Signed in. Local library is unavailable; document sync is disabled.');
+        await activate(user, epoch);
+
       } catch (error) {
         if (epoch !== sessionEpoch) return;
         setStatus(error.message, true);
@@ -798,17 +804,10 @@
 
     async function signout() {
       const epoch = ++sessionEpoch;
-      clearAutoSyncTimer();
-      deferredRemote = null;
-      activeSyncMeta = null;
-      activeMetaAccountId = null;
-      activeMetaDocId = null;
-      autoSyncQueued = false;
-      currentUser = null;
-      cloudDocs = [];
       setBusy(true);
       setStatus('Signing out…');
       try {
+        await activate(null, epoch);
         const res = await requestJson(SESSION_URL, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
@@ -828,7 +827,7 @@
       }
     }
 
-    async function refreshDocuments() {
+    async function refreshDocuments(restore = false) {
       if (!currentUser) {
         setStatus('Log in first to refresh cloud documents.', true);
         return;
@@ -854,6 +853,22 @@
         cloudDocs = Array.isArray(res.data?.documents)
           ? res.data.documents.map(sanitizeRemoteSummary).filter(Boolean)
           : [];
+        if (restore === true && editor?.documents) {
+          for (const item of cloudDocs) {
+            if (!isCurrent(epoch, accountId)) return;
+            if (editor.documents.some(doc => doc.id === item.id)) continue;
+            const response = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(item.id), {
+              method: 'GET', headers: { 'X-Reciter-Account': accountId },
+            });
+            if (!isCurrent(epoch, accountId)) return;
+            if (response.status === 401) return handleUnauthorized();
+            const doc = sanitizeRemoteDocument(response.data?.document);
+            if (response.ok && doc?.id === item.id && !editor.busy) {
+              await editor.applyCloudDownload(accountId, doc, { missingOnly: true });
+            }
+          }
+          if (!isCurrent(epoch, accountId)) return;
+        }
         setStatus(cloudDocs.length
           ? 'Loaded ' + cloudDocs.length + ' cloud ' + (cloudDocs.length === 1 ? 'document.' : 'documents.')
           : 'No cloud documents saved for this account yet.');
@@ -985,7 +1000,7 @@
           return;
         }
         const remoteDoc = sanitizeRemoteDocument(res.data?.document);
-        if (!remoteDoc) {
+        if (!remoteDoc || remoteDoc.id !== docId) {
           setStatus('Cloud returned an invalid document.', true);
           return;
         }
@@ -1174,7 +1189,7 @@
     signupBtn.addEventListener('click', signup);
     loginBtn.addEventListener('click', login);
     signoutBtn.addEventListener('click', signout);
-    refreshBtn.addEventListener('click', refreshDocuments);
+    refreshBtn.addEventListener('click', () => refreshDocuments());
     uploadBtn.addEventListener('click', uploadSelected);
     downloadBtn.addEventListener('click', downloadSelected);
     docSelect.addEventListener('change', () => {
@@ -1187,6 +1202,8 @@
     const confirmationToken = extractConfirmationTokenFromUrl();
     if (confirmationToken !== null) {
       handleConfirmationToken(confirmationToken);
+    } else if (editor?.changeAccount) {
+      checkSession();
     } else if (editor && typeof editor.hasAnyCloudAutoSync === 'function') {
       editor.hasAnyCloudAutoSync().then(hasAny => {
         if (hasAny && !sessionChecked && !handlingConfirmation && !busy) {

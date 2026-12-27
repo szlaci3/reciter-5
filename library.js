@@ -155,11 +155,100 @@
         }
         await this.db.meta.put({ key: 'initial-document-v1', value: true });
       });
-      this.generation = (await this.db.meta.get('generation'))?.value || null;
-      const documents = await this.list();
-      const selected = await this.db.meta.get('selected');
-      return { documents, selectedId: documents.some(doc => doc.id === selected?.value)
-        ? selected.value : documents.find(doc => !doc.trashedAt)?.id };
+      return this.changeAccount(null, true);
+    }
+    // Keep only the active account's rows in documents so search, Trash,
+    // playback and backup all see the same library. Swap atomically with
+    // the generation fence used by saves and imports in other tabs.
+    async changeAccount(accountId, startup = false) {
+      const { documents, meta } = this.db;
+      const result = await this.db.transaction('rw', documents, meta, async () => {
+        if (!startup) await this.assertGeneration();
+        const previous = (await meta.get('active-account'))?.value || null;
+        const shelf = id => 'account-documents:' + encodeURIComponent(id);
+        const selection = id => 'account-selection:' + JSON.stringify(id);
+        let selected = (await meta.get('selected'))?.value;
+        const rows = (await this.list()).filter(doc => !doc.learning);
+        let changed = previous !== accountId;
+        if (previous && changed) {
+          const shared = new Map((await meta.get('device-revisions'))?.value);
+          const outgoing = [];
+          for (const doc of rows) {
+            if (shared.get(doc.id) === doc.revision && !await meta.get(syncMetaKey(previous, doc.id))) continue;
+            outgoing.push(doc);
+          }
+          await meta.put({ key: shelf(previous), value: outgoing });
+          await documents.bulkDelete(outgoing.map(doc => doc.id));
+        } else if (!previous) {
+          // A legacy row can have metadata for several accounts. Revision
+          // counters alone cannot identify the author of a later edit.
+          const owners = new Map();
+          for (const { key, value } of await meta.where('key').startsWith(SYNC_META_PREFIX).toArray()) {
+            const [account, id] = key.slice(SYNC_META_PREFIX.length).split(':').map(decodeURIComponent);
+            if (!owners.has(id)) owners.set(id, []);
+            owners.get(id).push({ account, pending: value?.pending });
+          }
+          const migrated = new Map();
+          for (const doc of rows) {
+            const claims = owners.get(doc.id);
+            if (!claims) continue;
+            changed = true;
+            await documents.delete(doc.id);
+            const matches = claims.filter(({ pending }) => pending?.localRevision === doc.revision &&
+              pending.payloadFingerprint === JSON.stringify({ id: doc.id, title: doc.title, text: doc.text,
+                tags: doc.tags, baseRevision: pending.baseRevision }));
+            const owner = claims.length === 1 ? claims[0] : matches.length === 1 ? matches[0] : null;
+            if (!owner) {
+              await meta.put({ key: 'recovery:' + newId(), value: doc });
+            }
+            for (const claim of claims) {
+              let copy = doc;
+              if (claim !== owner) {
+                const p = claim.pending;
+                if (!hasReplayablePending(p, doc.id, p?.baseRevision)) continue;
+                copy = { ...doc, title: p.snapshot.title, text: p.snapshot.text, tags: p.snapshot.tags, revision: p.localRevision };
+              }
+              const key = shelf(claim.account);
+              if (!migrated.has(key)) migrated.set(key, (await meta.get(key))?.value || []);
+              migrated.get(key).push(copy);
+              if (doc.id === selected) await meta.put({ key: selection(claim.account), value: selected });
+            }
+          }
+          for (const [key, value] of migrated) await meta.put({ key, value });
+        }
+        if (changed) {
+          await meta.put({ key: selection(previous), value: selected });
+          selected = (await meta.get(selection(accountId)))?.value;
+          if (accountId) {
+            const incoming = (await meta.get(shelf(accountId)))?.value || [];
+            const device = (await this.list()).filter(doc => !doc.learning);
+            await meta.put({ key: 'device-revisions', value: device.map(doc => [doc.id, doc.revision]) });
+            await documents.bulkAdd(incoming);
+            await meta.delete(shelf(accountId));
+            selected ??= incoming.find(doc => !doc.trashedAt)?.id;
+          }
+          await meta.put({ key: 'active-account', value: accountId });
+          await meta.put({ key: 'generation', value: newId() });
+        }
+        const list = await this.list();
+        const selectedId = list.some(doc => doc.id === selected) ? selected : list.find(doc => !doc.trashedAt)?.id;
+        if (changed) await meta.put({ key: 'selected', value: selectedId });
+        return { documents: list, selectedId, generation: (await meta.get('generation'))?.value || null,
+          recovery: !!await meta.where('key').startsWith('recovery:').count() };
+      });
+      this.generation = result.generation;
+      this.accountId = accountId;
+      this.hasRecovery = result.recovery;
+      return result;
+    }
+    async recoveryBackup() {
+      return this.db.transaction('r', this.db.meta, async () => {
+        await this.assertGeneration();
+        if (this.accountId) throw new Error('Sign out before recovery.');
+        const rows = await this.db.meta.where('key').startsWith('recovery:').toArray();
+        return { format: 'reciter-library', version: 1, schemaVersion: 3, exportedAt: Date.now(),
+          selectedId: null, documents: rows.map(row => ({ ...row.value, id: newId() })), packages: [], progress: [] };
+      });
     }
     async assertGeneration() {
       if (((await this.db.meta.get('generation'))?.value || null) !== this.generation) {
@@ -481,6 +570,7 @@
         const existing = await this.db.documents.get(remoteDoc.id);
         const rawMeta = (await this.db.meta.get(key))?.value || null;
         const syncMeta = normalizeSyncMeta(rawMeta);
+        if (options.missingOnly && (existing || syncMeta.pending || syncMeta.conflict)) return { status: 'skipped' };
         if (!force && Number.isSafeInteger(rawMeta?.serverRevision) && remoteDoc.revision < rawMeta.serverRevision) {
           return {
             status: 'conflict',
@@ -503,7 +593,9 @@
             trashedAt: null,
           };
           await this.db.documents.add(doc);
-          await this.db.meta.put({ key: 'selected', value: doc.id });
+          const selectedId = options.missingOnly && list.length
+            ? (await this.db.meta.get('selected'))?.value || doc.id : doc.id;
+          await this.db.meta.put({ key: 'selected', value: selectedId });
           await this.db.meta.put({
             key,
             value: {
@@ -514,7 +606,7 @@
               pending: null,
             },
           });
-          return { status: 'created', documents: await this.list(), selectedId: doc.id, document: doc };
+          return { status: 'created', documents: await this.list(), selectedId, document: doc };
         }
         if (existing.trashedAt || existing.learning || (!force && (!rawMeta || syncMeta.localRevision !== existing.revision))) {
           return {
@@ -566,6 +658,20 @@
       const active = this.documents.find(doc => doc.id === result.selectedId);
       this.active = active ? { ...active } : null;
       this.state = 'saved'; this.emit();
+    }
+    async changeAccount(accountId) {
+      if (this.store.accountId === accountId) return;
+      while (this.busy) await new Promise(resolve => setTimeout(resolve, 10));
+      return this.transfer(async () => {
+        const result = await this.store.changeAccount(accountId);
+        this.documents = result.documents;
+        const active = this.documents.find(doc => doc.id === result.selectedId);
+        this.active = active ? { ...active } : null;
+        this.editVersion = this.savedVersion = 0;
+        this.loadVersion++;
+        this.state = 'saved'; this.error = null;
+        this.onAccountChange?.();
+      });
     }
     edit(fields) {
       if (this.busy || !this.active?.id || this.active.trashedAt) return;
