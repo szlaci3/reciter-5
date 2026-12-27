@@ -3,6 +3,7 @@
   const SESSION_URL = '/api/reciter/session';
   const DOCUMENTS_URL = '/api/reciter/documents';
   const REQUEST_TIMEOUT_MS = 15000;
+  const AUTO_SYNC_DEBOUNCE_MS = 400;
   const DOCUMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
   const MAX_TITLE_LENGTH = 200;
   const MAX_TEXT_LENGTH = 100000;
@@ -117,7 +118,7 @@
     return token;
   }
 
-  function mount({ editor } = {}) {
+  function mount({ editor, isPlaybackActive = () => false } = {}) {
     const panel = document.getElementById('cloud-sync-panel');
     if (!panel) return null;
 
@@ -129,6 +130,8 @@
     const signupBtn = document.getElementById('cloud-signup');
     const loginBtn = document.getElementById('cloud-login');
     const signedInControls = document.getElementById('cloud-signed-in-controls');
+    const autoSyncCheckbox = document.getElementById('cloud-auto-sync');
+    const useCloudBtn = document.getElementById('cloud-use-cloud');
     const signoutBtn = document.getElementById('cloud-signout');
     const uploadBtn = document.getElementById('cloud-upload');
     const refreshBtn = document.getElementById('cloud-refresh');
@@ -139,8 +142,17 @@
     let sessionChecked = false;
     let sessionEpoch = 0;
     let busy = false;
+    let autoSyncInFlight = false;
+    let autoSyncQueued = false;
+    let autoSyncTimer = null;
     let cloudDocs = [];
     let handlingConfirmation = false;
+    let activeSyncMeta = null;
+    let activeMetaAccountId = null;
+    let activeMetaDocId = null;
+    let lastObservedDocId = editor?.active?.id || null;
+    let metaLoadEpoch = 0;
+    let deferredRemote = null;
 
     function setStatus(message, isError = false) {
       statusEl.textContent = message;
@@ -149,6 +161,48 @@
 
     function isCurrent(epoch, accountId) {
       return epoch === sessionEpoch && Boolean(currentUser) && currentUser.id === accountId;
+    }
+
+    function isOrdinaryActive() {
+      const active = editor?.active;
+      return Boolean(active && !active.trashedAt && !active.learning);
+    }
+
+    function clearAutoSyncTimer() {
+      if (autoSyncTimer !== null) {
+        clearTimeout(autoSyncTimer);
+        autoSyncTimer = null;
+      }
+    }
+
+    function getMatchingMeta() {
+      const activeId = editor?.active?.id || null;
+      if (!currentUser || !activeId) return null;
+      if (activeMetaAccountId !== currentUser.id || activeMetaDocId !== activeId) return null;
+      return activeSyncMeta;
+    }
+
+    function renderAutoSyncControls() {
+      const signedIn = Boolean(currentUser);
+      const eligible = signedIn && isOrdinaryActive();
+      const meta = getMatchingMeta();
+      if (autoSyncCheckbox) {
+        autoSyncCheckbox.checked = Boolean(eligible && meta?.autoSync);
+        autoSyncCheckbox.disabled = busy || !eligible || !meta;
+      }
+      if (useCloudBtn) {
+        const showConflict = Boolean(eligible && meta?.conflict);
+        useCloudBtn.hidden = !showConflict;
+        useCloudBtn.disabled = busy || autoSyncInFlight || !showConflict;
+      }
+    }
+
+    function updateCloudDocSummary(remoteDoc) {
+      const summary = { id: remoteDoc.id, title: remoteDoc.title, revision: remoteDoc.revision };
+      const existingIndex = cloudDocs.findIndex(item => item.id === remoteDoc.id);
+      if (existingIndex >= 0) cloudDocs[existingIndex] = summary;
+      else cloudDocs.push(summary);
+      renderCloudDocuments();
     }
 
     function renderCloudDocuments() {
@@ -180,11 +234,18 @@
       signoutBtn.disabled = busy;
       uploadBtn.disabled = busy || !signedIn || !editor;
       refreshBtn.disabled = busy || !signedIn;
+      renderAutoSyncControls();
       renderCloudDocuments();
     }
 
     function setSignedOut(message, isError = false) {
       sessionEpoch++;
+      clearAutoSyncTimer();
+      deferredRemote = null;
+      activeSyncMeta = null;
+      activeMetaAccountId = null;
+      activeMetaDocId = null;
+      autoSyncQueued = false;
       busy = false;
       currentUser = null;
       cloudDocs = [];
@@ -199,6 +260,247 @@
     function setBusy(next) {
       busy = next;
       renderAuth();
+    }
+
+    function describeConflict(conflict) {
+      const reason = conflict?.reason || 'Both this device and the cloud changed since the last sync.';
+      const revNote = Number.isSafeInteger(conflict?.serverRevision)
+        ? ' (cloud revision ' + conflict.serverRevision + ')'
+        : '';
+      return 'Conflict' + revNote + ': ' + reason + ' Local text was kept and automatic sync is paused. Choose Use cloud version to replace your local copy.';
+    }
+
+    async function loadActiveSyncMeta() {
+      const active = editor?.active;
+      if (!currentUser || !active || active.trashedAt || active.learning || typeof editor?.getCloudSyncMeta !== 'function') {
+        metaLoadEpoch++;
+        activeSyncMeta = null;
+        activeMetaAccountId = null;
+        activeMetaDocId = null;
+        renderAutoSyncControls();
+        return null;
+      }
+      const myEpoch = ++metaLoadEpoch;
+      const accountId = currentUser.id;
+      const docId = active.id;
+      try {
+        const meta = await editor.getCloudSyncMeta(accountId, docId);
+        if (myEpoch !== metaLoadEpoch || !currentUser || currentUser.id !== accountId || editor?.active?.id !== docId) {
+          return null;
+        }
+        activeSyncMeta = meta;
+        activeMetaAccountId = accountId;
+        activeMetaDocId = docId;
+        renderAutoSyncControls();
+        return meta;
+      } catch {
+        return null;
+      }
+    }
+
+    async function recordConflict(epoch, accountId, docId, reason, localRevision, knownServerRevision = null) {
+      if (!isCurrent(epoch, accountId)) return;
+      let serverRevision = Number.isSafeInteger(knownServerRevision) ? knownServerRevision : null;
+      if (serverRevision === null) {
+        try {
+          const check = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
+            method: 'GET',
+            headers: { 'X-Reciter-Account': accountId },
+          });
+          if (!isCurrent(epoch, accountId)) return;
+          if (check.ok) {
+            const remoteDoc = sanitizeRemoteDocument(check.data?.document);
+            if (remoteDoc && remoteDoc.id === docId) serverRevision = remoteDoc.revision;
+          }
+        } catch {
+          // Best-effort metadata enrichment; keep conflict even when offline.
+        }
+      }
+      const conflict = { reason, serverRevision, localRevision, detectedAt: Date.now() };
+      await editor.setCloudConflict(accountId, docId, conflict);
+      if (!isCurrent(epoch, accountId)) return;
+      if (editor?.active?.id === docId) {
+        await loadActiveSyncMeta();
+        panel.open = true;
+        setStatus(describeConflict(conflict), true);
+      }
+    }
+
+    async function applyRemoteIfClean(epoch, accountId, docId, remoteDoc) {
+      if (!isCurrent(epoch, accountId) || editor?.active?.id !== docId) return;
+      const result = await editor.applyCloudDownload(accountId, remoteDoc);
+      if (!isCurrent(epoch, accountId)) return;
+      if (result.status === 'conflict') {
+        deferredRemote = null;
+        await recordConflict(epoch, accountId, docId, result.reason, editor?.active?.revision ?? null, remoteDoc.revision);
+        return;
+      }
+      deferredRemote = null;
+      await loadActiveSyncMeta();
+      if (result.status === 'created' || result.status === 'updated') {
+        updateCloudDocSummary(remoteDoc);
+        setStatus('Updated automatically from cloud (rev ' + remoteDoc.revision + ').');
+      }
+    }
+
+    function scheduleAutoSyncUpload(delayMs = AUTO_SYNC_DEBOUNCE_MS) {
+      clearAutoSyncTimer();
+      if (!currentUser || !isOrdinaryActive()) return;
+      const meta = getMatchingMeta();
+      if (!meta?.autoSync || meta.conflict) return;
+      autoSyncTimer = setTimeout(() => {
+        autoSyncTimer = null;
+        reconcileSelectedDocument({ reason: 'edit' });
+      }, delayMs);
+    }
+
+    async function runAutoUpload(epoch, accountId, docId) {
+      const meta = await editor.getCloudSyncMeta(accountId, docId);
+      if (!isCurrent(epoch, accountId) || !meta.autoSync || meta.conflict) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        setStatus('Sync pending (offline). Local edits are saved and will retry when online.');
+        return;
+      }
+      setStatus('Syncing changes automatically…');
+      let prepared;
+      try {
+        prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus('Sync pending: ' + (error.message || 'Could not prepare upload.'), true);
+        return;
+      }
+      if (!isCurrent(epoch, accountId)) return;
+      const { snapshot, baseRevision, mutationId } = prepared;
+      const res = await requestJson(DOCUMENTS_URL, {
+        method: 'PUT',
+        headers: {
+          'Content-Type': 'application/json',
+          'X-Reciter-Account': accountId,
+        },
+        body: JSON.stringify({
+          id: snapshot.id,
+          title: snapshot.title,
+          text: snapshot.text,
+          tags: snapshot.tags,
+          baseRevision,
+          mutationId,
+        }),
+      });
+      if (!isCurrent(epoch, accountId)) return;
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (res.status === 409) {
+        await recordConflict(
+          epoch,
+          accountId,
+          snapshot.id,
+          res.data?.error || 'This document has a newer revision in the cloud.',
+          snapshot.revision
+        );
+        return;
+      }
+      if (!res.ok) {
+        setStatus('Sync pending: ' + (res.data?.error || 'Cloud service unavailable. Will retry automatically.'), true);
+        return;
+      }
+      const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+      if (!remoteDoc || remoteDoc.id !== snapshot.id) {
+        setStatus('Sync pending: Cloud returned an unexpected document response.', true);
+        return;
+      }
+      await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
+      if (!isCurrent(epoch, accountId)) return;
+      updateCloudDocSummary(remoteDoc);
+      await loadActiveSyncMeta();
+      if (editor?.active?.id === snapshot.id && editor.active.revision !== snapshot.revision) {
+        autoSyncQueued = true;
+        setStatus('Sync pending: newer local edit saved.');
+        return;
+      }
+      setStatus('Automatically synced "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
+    }
+
+    async function runAutoPull(epoch, accountId, docId, meta) {
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        return;
+      }
+      const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
+        method: 'GET',
+        headers: { 'X-Reciter-Account': accountId },
+      });
+      if (!isCurrent(epoch, accountId) || editor?.active?.id !== docId) return;
+      if (res.status === 401) {
+        handleUnauthorized();
+        return;
+      }
+      if (res.status === 404) {
+        return;
+      }
+      if (!res.ok) {
+        setStatus('Could not check for cloud updates. Local copy remains available.', true);
+        return;
+      }
+      const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+      if (!remoteDoc || remoteDoc.id !== docId) return;
+      if (remoteDoc.revision <= meta.serverRevision) {
+        deferredRemote = null;
+        return;
+      }
+      if (isPlaybackActive()) {
+        deferredRemote = { accountId, docId, remoteDoc };
+        setStatus('Newer cloud version (rev ' + remoteDoc.revision + ') available. It will apply when playback stops.');
+        return;
+      }
+      await applyRemoteIfClean(epoch, accountId, docId, remoteDoc);
+    }
+
+    async function reconcileSelectedDocument({ reason = 'auto' } = {}) {
+      if (!currentUser || !editor || !isOrdinaryActive() || handlingConfirmation) return;
+      const active = editor.active;
+      if (!active) return;
+      if (autoSyncInFlight || busy) {
+        autoSyncQueued = true;
+        return;
+      }
+      const epoch = sessionEpoch;
+      const accountId = currentUser.id;
+      const docId = active.id;
+      autoSyncInFlight = true;
+      autoSyncQueued = false;
+      renderAutoSyncControls();
+      try {
+        const meta = await loadActiveSyncMeta();
+        if (!isCurrent(epoch, accountId) || !meta || editor?.active?.id !== docId) return;
+        if (!meta.autoSync) return;
+        if (meta.conflict) {
+          panel.open = true;
+          setStatus(describeConflict(meta.conflict), true);
+          return;
+        }
+        const hasPendingChanges = Boolean(meta.pending) || meta.localRevision !== active.revision;
+        if (hasPendingChanges || reason === 'enable' || reason === 'edit') {
+          if (reason === 'enable' && !hasPendingChanges) {
+            await runAutoPull(epoch, accountId, docId, meta);
+            return;
+          }
+          await runAutoUpload(epoch, accountId, docId);
+          return;
+        }
+        await runAutoPull(epoch, accountId, docId, meta);
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus('Sync pending: ' + (error.message || 'Could not reach cloud service. Local edits are saved and will retry automatically.'), true);
+      } finally {
+        autoSyncInFlight = false;
+        renderAutoSyncControls();
+        if (autoSyncQueued && isCurrent(epoch, accountId) && editor?.active?.id === docId) {
+          autoSyncQueued = false;
+          scheduleAutoSyncUpload(AUTO_SYNC_DEBOUNCE_MS);
+        }
+      }
     }
 
     async function checkSession() {
@@ -227,7 +529,13 @@
         if (epoch !== sessionEpoch) return;
         setStatus(error.message, true);
       } finally {
-        if (epoch === sessionEpoch) setBusy(false);
+        if (epoch === sessionEpoch) {
+          setBusy(false);
+          if (currentUser && editor) {
+            await loadActiveSyncMeta();
+            reconcileSelectedDocument({ reason: 'session' });
+          }
+        }
       }
     }
 
@@ -271,7 +579,13 @@
         setStatus('Could not verify this confirmation link right now. Please try again later.', true);
       } finally {
         handlingConfirmation = false;
-        if (epoch === sessionEpoch) setBusy(false);
+        if (epoch === sessionEpoch) {
+          setBusy(false);
+          if (currentUser && editor) {
+            await loadActiveSyncMeta();
+            reconcileSelectedDocument({ reason: 'confirm' });
+          }
+        }
       }
     }
 
@@ -343,12 +657,24 @@
         if (epoch !== sessionEpoch) return;
         setStatus(error.message, true);
       } finally {
-        if (epoch === sessionEpoch) setBusy(false);
+        if (epoch === sessionEpoch) {
+          setBusy(false);
+          if (currentUser && editor) {
+            await loadActiveSyncMeta();
+            reconcileSelectedDocument({ reason: 'login' });
+          }
+        }
       }
     }
 
     async function signout() {
       const epoch = ++sessionEpoch;
+      clearAutoSyncTimer();
+      deferredRemote = null;
+      activeSyncMeta = null;
+      activeMetaAccountId = null;
+      activeMetaDocId = null;
+      autoSyncQueued = false;
       currentUser = null;
       cloudDocs = [];
       setBusy(true);
@@ -463,10 +789,8 @@
         }
         await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
         if (!isCurrent(epoch, accountId)) return;
-        const existingIndex = cloudDocs.findIndex(item => item.id === remoteDoc.id);
-        const summary = { id: remoteDoc.id, title: remoteDoc.title, revision: remoteDoc.revision };
-        if (existingIndex >= 0) cloudDocs[existingIndex] = summary;
-        else cloudDocs.push(summary);
+        updateCloudDocSummary(remoteDoc);
+        await loadActiveSyncMeta();
         setStatus('Uploaded "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
       } catch (error) {
         if (!isCurrent(epoch, accountId)) return;
@@ -519,6 +843,8 @@
           setStatus('Download conflict: ' + result.reason + ' Both your local copy and the cloud copy were kept unchanged.', true);
           return;
         }
+        deferredRemote = null;
+        await loadActiveSyncMeta();
         if (result.status === 'created') {
           setStatus('Downloaded "' + result.document.title + '" as a new local copy (cloud revision ' + remoteDoc.revision + '). Downloaded copies remain in this browser after sign-out.');
           return;
@@ -532,11 +858,156 @@
       }
     }
 
+    async function toggleAutoSync() {
+      if (!currentUser || !editor || !isOrdinaryActive()) {
+        renderAutoSyncControls();
+        return;
+      }
+      const enabled = Boolean(autoSyncCheckbox.checked);
+      const epoch = sessionEpoch;
+      const accountId = currentUser.id;
+      const docId = editor.active.id;
+      clearAutoSyncTimer();
+      if (!enabled) deferredRemote = null;
+      try {
+        const nextMeta = await editor.setCloudAutoSync(accountId, docId, enabled);
+        if (!isCurrent(epoch, accountId) || editor?.active?.id !== docId) return;
+        activeSyncMeta = nextMeta;
+        activeMetaAccountId = accountId;
+        activeMetaDocId = docId;
+        renderAutoSyncControls();
+        if (!enabled) {
+          setStatus('Automatic sync turned off for this document. Edits stay local until you upload or re-enable sync.');
+          return;
+        }
+        if (nextMeta.conflict) {
+          panel.open = true;
+          setStatus(describeConflict(nextMeta.conflict), true);
+          return;
+        }
+        reconcileSelectedDocument({ reason: 'enable' });
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus(error.message || 'Could not update automatic sync preference.', true);
+        await loadActiveSyncMeta();
+      }
+    }
+
+    async function useCloudVersion() {
+      if (!currentUser || !editor || !isOrdinaryActive()) return;
+      const epoch = sessionEpoch;
+      const accountId = currentUser.id;
+      const docId = editor.active.id;
+      clearAutoSyncTimer();
+      setBusy(true);
+      setStatus('Loading latest cloud version…');
+      try {
+        const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
+          method: 'GET',
+          headers: { 'X-Reciter-Account': accountId },
+        });
+        if (!isCurrent(epoch, accountId)) return;
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (!res.ok) {
+          setStatus(res.data?.error || 'Could not load the cloud version. Your local copy was kept unchanged.', true);
+          return;
+        }
+        const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+        if (!remoteDoc || remoteDoc.id !== docId) {
+          setStatus('Cloud returned an invalid document. Your local copy was kept unchanged.', true);
+          return;
+        }
+        const result = await editor.applyCloudDownload(accountId, remoteDoc, { force: true });
+        if (!isCurrent(epoch, accountId)) return;
+        if (result.status === 'conflict') {
+          setStatus(result.reason + ' Your local copy was kept unchanged.', true);
+          return;
+        }
+        deferredRemote = null;
+        updateCloudDocSummary(remoteDoc);
+        const meta = await loadActiveSyncMeta();
+        setStatus(meta?.autoSync
+          ? 'Loaded cloud version (rev ' + remoteDoc.revision + '). Automatic sync resumed.'
+          : 'Loaded cloud version (rev ' + remoteDoc.revision + ').');
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus(error.message || 'Could not load the cloud version.', true);
+      } finally {
+        if (epoch === sessionEpoch) setBusy(false);
+      }
+    }
+
+    function onPlaybackChange(active) {
+      if (active || !deferredRemote || !currentUser || !editor) return;
+      if (deferredRemote.accountId !== currentUser.id || deferredRemote.docId !== editor.active?.id) {
+        deferredRemote = null;
+        return;
+      }
+      const pending = deferredRemote;
+      const epoch = sessionEpoch;
+      applyRemoteIfClean(epoch, pending.accountId, pending.docId, pending.remoteDoc);
+    }
+
+    function handleOnline() {
+      if (!currentUser || !editor || !isOrdinaryActive()) return;
+      reconcileSelectedDocument({ reason: 'online' });
+    }
+
+    if (editor) {
+      const prevOnLocalSave = editor.onLocalSave;
+      editor.onLocalSave = doc => {
+        prevOnLocalSave?.(doc);
+        if (!currentUser || !doc || doc.id !== editor.active?.id || doc.trashedAt || doc.learning) return;
+        const meta = getMatchingMeta();
+        if (!meta?.autoSync) return;
+        if (meta.conflict) {
+          panel.open = true;
+          setStatus(describeConflict(meta.conflict), true);
+          return;
+        }
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setStatus('Sync pending (offline). Local edits are saved and will retry when online.');
+          return;
+        }
+        setStatus('Sync pending…');
+        if (autoSyncInFlight) {
+          autoSyncQueued = true;
+          return;
+        }
+        scheduleAutoSyncUpload(AUTO_SYNC_DEBOUNCE_MS);
+      };
+
+      const prevOnStateChange = editor.onStateChange;
+      editor.onStateChange = inst => {
+        prevOnStateChange?.(inst);
+        const nextDocId = inst?.active?.id || null;
+        if (nextDocId !== lastObservedDocId) {
+          lastObservedDocId = nextDocId;
+          clearAutoSyncTimer();
+          deferredRemote = null;
+          if (currentUser) {
+            loadActiveSyncMeta().then(meta => {
+              if (meta?.autoSync) reconcileSelectedDocument({ reason: 'select' });
+            });
+          } else {
+            renderAutoSyncControls();
+          }
+        } else {
+          renderAutoSyncControls();
+        }
+      };
+    }
+
     panel.addEventListener('toggle', () => {
       if (panel.open && !sessionChecked && !handlingConfirmation && !busy) {
         checkSession();
       }
     });
+    autoSyncCheckbox?.addEventListener('change', toggleAutoSync);
+    useCloudBtn?.addEventListener('click', useCloudVersion);
     signupBtn.addEventListener('click', signup);
     loginBtn.addEventListener('click', login);
     signoutBtn.addEventListener('click', signout);
@@ -546,15 +1017,22 @@
     docSelect.addEventListener('change', () => {
       downloadBtn.disabled = busy || !editor || !docSelect.value;
     });
+    window.addEventListener('online', handleOnline);
 
     renderAuth();
 
     const confirmationToken = extractConfirmationTokenFromUrl();
     if (confirmationToken !== null) {
       handleConfirmationToken(confirmationToken);
+    } else if (editor && typeof editor.hasAnyCloudAutoSync === 'function') {
+      editor.hasAnyCloudAutoSync().then(hasAny => {
+        if (hasAny && !sessionChecked && !handlingConfirmation && !busy) {
+          checkSession();
+        }
+      }).catch(() => {});
     }
 
-    return { checkSession, refreshDocuments };
+    return { checkSession, refreshDocuments, onPlaybackChange, reconcileSelectedDocument };
   }
 
   const api = { mount };

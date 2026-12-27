@@ -13,7 +13,7 @@
   // Discard obsolete connection credentials while keeping listening preferences.
   delete saved.pcUrl;
   try { sessionStorage.removeItem('reciter-pc-key'); } catch {}
-  let libraryLoading = true, learningUI = null;
+  let libraryLoading = true, learningUI = null, cloudSyncUI = null;
   function edgeConfig() { return { warmup: true, source: $('source').value }; }
   const engine = new EdgeSpeech(synth, edgeConfig, message => { $('connection').textContent = 'Selected: ' + $('source').selectedOptions[0].textContent + ' · ' + message; }, $('edge-audio'));
   const voiceId = v => `${v.voiceURI}|${v.name}|${v.lang}`;
@@ -50,6 +50,7 @@
     $('passage').value = String(player.index);
     $('preview').textContent = player.items[player.index] || '';
     learningUI?.sync();
+    cloudSyncUI?.onPlaybackChange(['speaking', 'waiting', 'paused'].includes(player.state));
   }
   function loadVoices() {
     voices = synth?.getVoices() || [];
@@ -125,7 +126,12 @@
       libraryLoading = false; render();
       if (editor && window.ReciterPackages) learningUI = await ReciterPackages.mount({ editor, player, play,
         unlock: () => { if ($('source').value === 'gemini') engine.unlock(); } });
-      if (window.ReciterCloudSync) ReciterCloudSync.mount({ editor });
+      if (window.ReciterCloudSync) {
+        cloudSyncUI = ReciterCloudSync.mount({
+          editor,
+          isPlaybackActive: () => ['speaking', 'waiting', 'paused'].includes(player.state),
+        });
+      }
     })
     .catch(error => { if (document) $('package-status').textContent = 'Packages could not start: ' + error.message; })
     .finally(() => { libraryLoading = false; render(); });
