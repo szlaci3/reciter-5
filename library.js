@@ -456,9 +456,11 @@
         const existing = normalizeSyncMeta((await this.db.meta.get(key))?.value);
         const currentServerRevision = existing.serverRevision;
         const nextServerRevision = Math.max(currentServerRevision, serverRevision);
-        const pending = existing.pending && existing.pending.mutationId === mutationId ? null : existing.pending;
-        const nextLocalRevision = serverRevision >= currentServerRevision ? localRevision : existing.localRevision;
-        const nextConflict = serverRevision >= currentServerRevision ? null : existing.conflict;
+        const isCurrentPending = Boolean(existing.pending && existing.pending.mutationId === mutationId);
+        const pending = isCurrentPending ? null : existing.pending;
+        const advance = serverRevision > currentServerRevision || isCurrentPending;
+        const nextLocalRevision = advance ? localRevision : existing.localRevision;
+        const nextConflict = advance ? null : existing.conflict;
         await this.db.meta.put({
           key,
           value: {

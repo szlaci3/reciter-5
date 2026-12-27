@@ -41,6 +41,54 @@
     });
   }
 
+  function normalizeTagsForFingerprint(value = []) {
+    if (!Array.isArray(value)) return [];
+    const seen = new Set();
+    return value
+      .filter(tag => typeof tag === 'string')
+      .map(tag => tag.trim())
+      .filter(tag => tag && !seen.has(tag.toLowerCase()) && seen.add(tag.toLowerCase()));
+  }
+
+  function hasPendingSnapshot(pending, docId) {
+    return Boolean(
+      pending?.snapshot
+      && typeof pending.snapshot === 'object'
+      && pending.snapshot.id === docId
+      && typeof pending.snapshot.title === 'string'
+      && typeof pending.snapshot.text === 'string'
+      && Array.isArray(pending.snapshot.tags)
+      && pending.snapshot.tags.every(tag => typeof tag === 'string')
+    );
+  }
+
+  function isLegacyPending(pending, docId, serverRevision) {
+    return Boolean(
+      pending
+      && typeof pending === 'object'
+      && typeof pending.mutationId === 'string'
+      && pending.mutationId.trim()
+      && Number.isSafeInteger(pending.baseRevision)
+      && pending.baseRevision >= 0
+      && pending.baseRevision === serverRevision
+      && Number.isSafeInteger(pending.localRevision)
+      && pending.localRevision >= 1
+      && typeof pending.payloadFingerprint === 'string'
+      && pending.payloadFingerprint.length > 0
+      && !hasPendingSnapshot(pending, docId)
+    );
+  }
+
+  function snapshotMatchesPending(active, pending) {
+    if (!active || !pending || active.revision !== pending.localRevision) return false;
+    return makePayloadFingerprint({
+      id: active.id,
+      title: active.title,
+      text: active.text,
+      tags: normalizeTagsForFingerprint(active.tags),
+    }, pending.baseRevision) === pending.payloadFingerprint;
+  }
+
   function sanitizeUser(raw) {
     if (!raw || typeof raw !== 'object' || typeof raw.id !== 'string' || !raw.id.trim()) {
       return null;
@@ -354,6 +402,58 @@
       }, delayMs);
     }
 
+    async function recoverLegacyPending(epoch, accountId, docId, pending) {
+      const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
+        method: 'GET',
+        headers: { 'X-Reciter-Account': accountId },
+      });
+      if (!isCurrent(epoch, accountId)) return { status: 'stale' };
+      if (res.status === 401) {
+        handleUnauthorized();
+        return { status: 'unauthorized' };
+      }
+      if (res.status === 404) {
+        if (pending.baseRevision === 0) {
+          return { status: 'uncommitted' };
+        }
+        return {
+          status: 'conflict',
+          reason: 'The cloud copy is missing for a previously synced document.',
+          serverRevision: null,
+        };
+      }
+      if (!res.ok) {
+        return {
+          status: 'error',
+          message: res.data?.error || 'Could not verify a previous pending upload. Local edits are saved and will retry later.',
+        };
+      }
+      const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+      if (!remoteDoc || remoteDoc.id !== docId) {
+        return {
+          status: 'error',
+          message: 'Cloud returned an unexpected document response.',
+        };
+      }
+      if (remoteDoc.revision === pending.baseRevision) {
+        return { status: 'uncommitted', remoteDoc };
+      }
+      if (remoteDoc.revision === pending.baseRevision + 1) {
+        if (makePayloadFingerprint(remoteDoc, pending.baseRevision) === pending.payloadFingerprint) {
+          await editor.finishCloudUpload(accountId, docId, pending.localRevision, remoteDoc.revision, pending.mutationId);
+          if (!isCurrent(epoch, accountId)) return { status: 'stale' };
+          updateCloudDocSummary(remoteDoc);
+          await loadActiveSyncMeta();
+          return { status: 'recovered', remoteDoc };
+        }
+      }
+      return {
+        status: 'conflict',
+        reason: 'This document has a newer revision in the cloud.',
+        serverRevision: remoteDoc.revision,
+      };
+    }
+
     async function runAutoUpload(epoch, accountId, docId) {
       let followUpPending = true;
       while (followUpPending) {
@@ -365,6 +465,27 @@
           return;
         }
         setStatus('Syncing changes automatically…');
+        if (isLegacyPending(meta.pending, docId, meta.serverRevision) && !snapshotMatchesPending(editor?.active, meta.pending)) {
+          const recovery = await recoverLegacyPending(epoch, accountId, docId, meta.pending);
+          if (recovery.status === 'stale' || recovery.status === 'unauthorized') return;
+          if (recovery.status === 'error') {
+            setStatus('Sync pending: ' + recovery.message, true);
+            return;
+          }
+          if (recovery.status === 'conflict') {
+            await recordConflict(
+              epoch,
+              accountId,
+              docId,
+              recovery.reason,
+              editor?.active?.revision ?? meta.pending.localRevision,
+              recovery.serverRevision
+            );
+            return;
+          }
+          const refreshedMeta = await editor.getCloudSyncMeta(accountId, docId);
+          if (!isCurrent(epoch, accountId) || editor?.active?.id !== docId || !refreshedMeta.autoSync || refreshedMeta.conflict) return;
+        }
         let prepared;
         try {
           prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
@@ -758,6 +879,23 @@
       setBusy(true);
       setStatus('Saving local edits before upload…');
       try {
+        const active = editor.active;
+        if (active && !active.trashedAt && !active.learning && typeof editor.getCloudSyncMeta === 'function') {
+          const meta = await editor.getCloudSyncMeta(accountId, active.id);
+          if (!isCurrent(epoch, accountId)) return;
+          if (meta && isLegacyPending(meta.pending, active.id, meta.serverRevision) && !snapshotMatchesPending(active, meta.pending)) {
+            const recovery = await recoverLegacyPending(epoch, accountId, active.id, meta.pending);
+            if (recovery.status === 'stale' || recovery.status === 'unauthorized') return;
+            if (recovery.status === 'error') {
+              setStatus(recovery.message, true);
+              return;
+            }
+            if (recovery.status === 'conflict') {
+              setStatus('Upload conflict: this document has a newer revision in the cloud. Both copies were left untouched.', true);
+              return;
+            }
+          }
+        }
         while (true) {
           const prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
           if (!isCurrent(epoch, accountId)) return;
