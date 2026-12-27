@@ -63,6 +63,9 @@ summary { cursor: pointer; }
 .document-card[aria-pressed=true] { border-color: #fff; }
 #material-section { border-top: 6px solid var(--document-color, var(--border)); }
 #editing-document { overflow-wrap: anywhere; font-weight: 600; }
+#cloud-auto-sync { accent-color: var(--accent); }
+#cloud-auto-indicator { color: #ffd093; }
+#cloud-auto-status:empty { display: none; }
 #save-status[data-state=error] { color: #ffd093; }
 [hidden] { display: none !important; }
 @media (max-width: 480px) {

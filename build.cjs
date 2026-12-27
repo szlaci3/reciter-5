@@ -3,7 +3,7 @@ const path = require('node:path');
 
 const files = [
   'index.html', 'favicon.svg', 'style.css', 'speech.js', 'edge-speech.js',
-  'app.js', 'library.js', 'library-ui.js', 'learning.js', 'package-ui.js',
+  'app.js', 'library.js', 'library-ui.js', 'learning.js', 'package-ui.js', 'cloud-sync.js',
   'dexie.js', 'dexie.LICENSE'
 ];
 
