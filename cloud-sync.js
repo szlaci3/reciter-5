@@ -1,4 +1,4 @@
-/* Explicit selected-document cloud sync. No background polling or browser token storage. */
+/* Manual and opt-in document sync over the existing same-origin session. */
 (function (root) {
   const SESSION_URL = '/api/reciter/session';
   const DOCUMENTS_URL = '/api/reciter/documents';
@@ -10,22 +10,24 @@
   const MAX_TAG_LENGTH = 60;
   const MAX_CONFIRMATION_TOKEN_LENGTH = 4096;
 
+  class SnapshotError extends Error {}
+
   function validateSnapshot(doc) {
     if (!doc || typeof doc.id !== 'string' || !DOCUMENT_ID_RE.test(doc.id)) {
-      throw new Error('Document ID must be 1 to 100 ASCII letters, digits, underscores, or dashes.');
+      throw new SnapshotError('Document ID must be 1 to 100 ASCII letters, digits, underscores, or dashes.');
     }
     if (typeof doc.title !== 'string' || doc.title.length < 1 || doc.title.length > MAX_TITLE_LENGTH || doc.title.trim().length < 1) {
-      throw new Error('Title must be 1 to 200 non-empty characters before uploading.');
+      throw new SnapshotError('Title must be 1 to 200 non-empty characters before uploading.');
     }
     if (typeof doc.text !== 'string' || doc.text.length > MAX_TEXT_LENGTH) {
-      throw new Error('Text must be at most 100,000 characters before uploading.');
+      throw new SnapshotError('Text must be at most 100,000 characters before uploading.');
     }
     if (!Array.isArray(doc.tags) || doc.tags.length > MAX_TAGS) {
-      throw new Error('A document can have at most 20 topic tags before uploading.');
+      throw new SnapshotError('A document can have at most 20 topic tags before uploading.');
     }
     for (const tag of doc.tags) {
       if (typeof tag !== 'string' || tag.length < 1 || tag.length > MAX_TAG_LENGTH || tag.trim().length < 1) {
-        throw new Error('Each topic tag must be 1 to 60 non-empty characters before uploading.');
+        throw new SnapshotError('Each topic tag must be 1 to 60 non-empty characters before uploading.');
       }
     }
   }
@@ -78,9 +80,9 @@
     return user.email ? 'Signed in as ' + user.email : 'Signed in (account ' + user.id + ')';
   }
 
-  async function requestJson(url, options = {}) {
+  async function requestJson(url, options = {}, timeout = REQUEST_TIMEOUT_MS) {
     const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => controller.abort(), timeout);
     try {
       const response = await fetch(url, {
         credentials: 'same-origin',
@@ -117,7 +119,7 @@
     return token;
   }
 
-  function mount({ editor } = {}) {
+  function mount({ editor, isPlaybackActive = () => false } = {}) {
     const panel = document.getElementById('cloud-sync-panel');
     if (!panel) return null;
 
@@ -135,6 +137,14 @@
     const docSelect = document.getElementById('cloud-document-select');
     const downloadBtn = document.getElementById('cloud-download');
 
+    const autoLabel = document.getElementById('cloud-auto-label');
+    const autoCheckbox = document.getElementById('cloud-auto-sync');
+    const autoStatus = document.getElementById('cloud-auto-status');
+    const autoIndicator = document.getElementById('cloud-auto-indicator');
+    const useCloudBtn = document.getElementById('cloud-use-version');
+    const store = editor?.store;
+    let autoTimer, autoRun, autoView, preferenceChange, resolving;
+    let autoDelay = 600, signedOutPendingId = null, automaticNeedsRun = false;
     let currentUser = null;
     let sessionChecked = false;
     let sessionEpoch = 0;
@@ -168,6 +178,254 @@
       downloadBtn.disabled = busy || !editor || !docSelect.value;
     }
 
+    function selectedOrdinaryId() {
+      const doc = editor?.active;
+      return doc && !doc.trashedAt && !doc.learning && DOCUMENT_ID_RE.test(doc.id) ? doc.id : null;
+    }
+
+    function renderAutomatic() {
+      const id = selectedOrdinaryId();
+      const view = autoView?.id === id && autoView.accountId === currentUser?.id ? autoView : null;
+      const available = Boolean(currentUser && id);
+      autoLabel.hidden = !available;
+      autoCheckbox.checked = Boolean(view?.state?.auto?.enabled);
+      autoCheckbox.disabled = !available || !view || busy || editor?.busy || Boolean(preferenceChange || resolving);
+      useCloudBtn.hidden = !view?.state?.auto?.enabled || !view.state.auto.conflict;
+      useCloudBtn.disabled = busy || editor?.busy || Boolean(preferenceChange || resolving);
+      autoStatus.textContent = view?.message || '';
+      autoIndicator.textContent = view?.indicator ||
+        (!currentUser && id && signedOutPendingId === id ? ' — Pending' : '');
+    }
+
+    function showAutomatic(accountId, id, state, message = '', indicator = '') {
+      if (currentUser?.id !== accountId || selectedOrdinaryId() !== id) return;
+      const auto = state.auto;
+      if (auto?.enabled) {
+        if (auto.conflict) {
+          message ||= 'Sync conflict. Your local draft is saved. Use the cloud version to resolve it.';
+          indicator ||= ' — Conflict';
+        } else if (auto.queued || auto.flight || editor.dirty) {
+          message ||= 'Sync pending. You can keep editing.';
+          indicator ||= ' — Pending';
+        } else if (state.doc && state.doc.revision !== state.localRevision) {
+          message ||= 'This copy has local-only edits. Turn automatic sync off and on to share them with this account.';
+          indicator ||= ' — Local edits';
+        } else {
+          message ||= 'Automatically synced.';
+        }
+      }
+      autoView = { accountId, id, state, message, indicator };
+      renderAutomatic();
+    }
+
+    function scheduleAutomatic(delay = 0) {
+      if (!store || !currentUser) return;
+      if (autoTimer !== undefined) clearTimeout(autoTimer);
+      autoTimer = setTimeout(() => {
+        autoTimer = undefined;
+        if (busy || autoRun || preferenceChange || resolving) return;
+        const epoch = sessionEpoch, accountId = currentUser?.id;
+        if (!accountId) return;
+        autoRun = runAutomatic(epoch, accountId).catch(error => {
+          if (!isCurrent(epoch, accountId)) return;
+          const id = selectedOrdinaryId();
+          if (autoView?.accountId === accountId && autoView.id === id) {
+            showAutomatic(accountId, id, autoView.state, 'Sync pending. ' + error.message, ' — Pending');
+          }
+        }).finally(() => {
+          autoRun = null;
+          if (automaticNeedsRun) {
+            automaticNeedsRun = false;
+            scheduleAutomatic();
+          }
+        });
+      }, delay);
+    }
+
+    async function showSignedOutPending() {
+      const id = selectedOrdinaryId();
+      if (!id || !store || currentUser) return;
+      try {
+        const owner = await store.pendingOwner(id);
+        const state = owner && await store.automaticState(owner, id);
+        if (!currentUser && id === selectedOrdinaryId()) {
+          signedOutPendingId = state?.auto?.enabled ? id : null;
+          renderAutomatic();
+        }
+      } catch {
+        // If storage is unavailable, the library reports its own error.
+      }
+    }
+
+    function wakeAutomatic() {
+      autoDelay = 600;
+      if (!currentUser) { showSignedOutPending(); return; }
+      if (autoRun) automaticNeedsRun = true;
+      else scheduleAutomatic();
+    }
+
+    function putDocument(accountId, prepared, timeout) {
+      const { snapshot, baseRevision, mutationId } = prepared;
+      return requestJson(DOCUMENTS_URL, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json', 'X-Reciter-Account': accountId },
+        body: JSON.stringify({ id: snapshot.id, title: snapshot.title, text: snapshot.text,
+          tags: snapshot.tags, baseRevision, mutationId }),
+      }, timeout);
+    }
+
+    function getDocument(accountId, id, timeout) {
+      return requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(id), {
+        method: 'GET', headers: { 'X-Reciter-Account': accountId },
+      }, timeout);
+    }
+
+    function rememberDocument(remote) {
+      const summary = { id: remote.id, title: remote.title, revision: remote.revision };
+      const index = cloudDocs.findIndex(doc => doc.id === remote.id);
+      if (index >= 0) cloudDocs[index] = summary;
+      else cloudDocs.push(summary);
+      renderCloudDocuments();
+    }
+
+    async function runAutomatic(epoch, accountId) {
+      const id = selectedOrdinaryId();
+      const current = () => isCurrent(epoch, accountId);
+      const ready = () => current() && !busy && !preferenceChange && !resolving && navigator.onLine !== false;
+      const pendingIds = await store.automaticDocuments(accountId);
+      if (!current()) return;
+      const ids = new Set(id ? [id, ...pendingIds] : pendingIds);
+      let retry = false;
+      for (const docId of ids) {
+        if (!current()) return;
+        let state = await store.automaticState(accountId, docId);
+        if (!current()) return;
+        showAutomatic(accountId, docId, state);
+        if (!ready() || !state.doc || !state.auto?.enabled || state.auto.conflict || state.blocked) continue;
+        try {
+          if (state.auto.flight || state.auto.queued) {
+            const prepared = await store.prepareAutomaticUpload(accountId, docId, validateSnapshot,
+              makePayloadFingerprint, ready);
+            if (!prepared || !ready()) continue;
+            const response = await putDocument(accountId, prepared, 2200);
+            if (response.status === 401 && current()) { handleUnauthorized(); return; }
+            if (response.status === 409) {
+              await store.markAutomaticConflict(accountId, docId, prepared.baseRevision, current);
+            } else if (response.ok) {
+              const remote = sanitizeRemoteDocument(response.data?.document);
+              if (!remote || remote.id !== docId) throw new Error('Cloud returned an unexpected document response.');
+              // The receipt belongs to the captured account even if the user signed out during the request.
+              await editor.finishCloudUpload(accountId, docId, prepared.snapshot.revision, remote.revision, prepared.mutationId);
+              if (current()) rememberDocument(remote);
+            } else {
+              if (response.status >= 500 || response.status === 429) throw new Error('Cloud sync is temporarily unavailable.');
+              if ([400, 413, 415].includes(response.status)) {
+                await store.rejectAutomaticUpload(accountId, docId, prepared.mutationId);
+              }
+              showAutomatic(accountId, docId, state, 'Sync pending. ' + (response.data?.error || 'Cloud could not save this document.'));
+              continue;
+            }
+            if (!current()) return;
+            state = await store.automaticState(accountId, docId);
+            if (!current()) return;
+            showAutomatic(accountId, docId, state);
+            if (state.auto?.queued && !state.auto.conflict) automaticNeedsRun = true;
+          }
+          if (!ready() || docId !== selectedOrdinaryId() || !state.auto?.enabled || state.auto.conflict ||
+              state.auto.queued || state.auto.flight) continue;
+          const response = await getDocument(accountId, docId, 2200);
+          if (!current()) return;
+          if (response.status === 401) { handleUnauthorized(); return; }
+          if (response.status === 404) continue;
+          const remote = sanitizeRemoteDocument(response.data?.document);
+          if (!response.ok || !remote || remote.id !== docId) throw new Error('Could not check the cloud version.');
+          if (!ready() || docId !== selectedOrdinaryId() || remote.revision <= (state.serverRevision ?? 0)) continue;
+          state = await store.automaticState(accountId, docId);
+          if (!ready() || !state.doc || !state.auto?.enabled || state.blocked || docId !== selectedOrdinaryId() ||
+              remote.revision <= (state.serverRevision ?? 0)) continue;
+          if (state.auto.flight || state.auto.queued) {
+            automaticNeedsRun = true;
+            continue;
+          }
+          if (editor.dirty || editor.busy) continue;
+          if (state.doc.revision !== state.localRevision) {
+            await store.markAutomaticConflict(accountId, docId, state.serverRevision ?? 0, current);
+          } else if (isPlaybackActive()) {
+            showAutomatic(accountId, docId, state, 'Cloud update pending until playback stops.', ' — Pending');
+            continue;
+          } else {
+            await editor.applyCloudDownload(accountId, remote, {
+              canApply: () => ready() && !isPlaybackActive() && selectedOrdinaryId() === docId,
+            });
+            if (current()) rememberDocument(remote);
+          }
+          const updated = await store.automaticState(accountId, docId);
+          if (current()) showAutomatic(accountId, docId, updated);
+        } catch (error) {
+          if (!current()) return;
+          showAutomatic(accountId, docId, state, 'Sync pending. ' + error.message, ' — Pending');
+          if (error.name !== 'ConflictError' && !(error instanceof SnapshotError)) retry = true;
+        }
+      }
+      if (retry && ready()) {
+        scheduleAutomatic(autoDelay);
+        autoDelay = Math.min(4000, autoDelay * 2);
+      }
+    }
+
+    async function changePreference() {
+      const id = selectedOrdinaryId();
+      if (!currentUser || !id || busy || preferenceChange || resolving) return;
+      const epoch = sessionEpoch, accountId = currentUser.id, enabled = autoCheckbox.checked;
+      const current = () => isCurrent(epoch, accountId) && id === selectedOrdinaryId();
+      preferenceChange = { id };
+      renderAutomatic();
+      try {
+        await editor.transfer(() => store.setAutomatic(accountId, id, enabled, current));
+        const state = await store.automaticState(accountId, id);
+        if (current()) showAutomatic(accountId, id, state);
+      } catch (error) {
+        if (current()) setStatus(error.message, true);
+      } finally {
+        preferenceChange = null;
+        renderAutomatic();
+        wakeAutomatic();
+      }
+    }
+
+    async function useCloudVersion() {
+      const id = selectedOrdinaryId();
+      if (!currentUser || !id || busy || preferenceChange || resolving) return;
+      if (isPlaybackActive()) {
+        setStatus('Stop playback before using the cloud version.', true);
+        return;
+      }
+      const epoch = sessionEpoch, accountId = currentUser.id, editVersion = editor.editVersion;
+      const canApply = () => isCurrent(epoch, accountId) && id === selectedOrdinaryId() &&
+        editor.editVersion === editVersion && !isPlaybackActive();
+      resolving = true;
+      renderAutomatic();
+      try {
+        const response = await getDocument(accountId, id, 2200);
+        if (!isCurrent(epoch, accountId)) return;
+        if (response.status === 401) { handleUnauthorized(); return; }
+        const remote = sanitizeRemoteDocument(response.data?.document);
+        if (!response.ok || !remote || remote.id !== id) throw new Error('Could not load the cloud version.');
+        const result = canApply() && await editor.applyCloudDownload(accountId, remote, { resolve: true, canApply });
+        if (result?.status !== 'updated') throw new Error('The local copy could not be replaced. Try again when editing and playback have stopped.');
+        if (isCurrent(epoch, accountId)) {
+          rememberDocument(remote);
+          setStatus('Loaded the cloud version. Automatic sync has resumed.');
+        }
+      } catch (error) {
+        if (isCurrent(epoch, accountId)) setStatus(error.message, true);
+      } finally {
+        resolving = false;
+        renderAutomatic();
+        wakeAutomatic();
+      }
+    }
+
     function renderAuth() {
       accountEl.textContent = displayIdentity(currentUser);
       const signedIn = Boolean(currentUser);
@@ -181,6 +439,7 @@
       uploadBtn.disabled = busy || !signedIn || !editor;
       refreshBtn.disabled = busy || !signedIn;
       renderCloudDocuments();
+      renderAutomatic();
     }
 
     function setSignedOut(message, isError = false) {
@@ -190,6 +449,7 @@
       cloudDocs = [];
       renderAuth();
       if (message) setStatus(message, isError);
+      wakeAutomatic();
     }
 
     function handleUnauthorized() {
@@ -199,6 +459,7 @@
     function setBusy(next) {
       busy = next;
       renderAuth();
+      if (!busy) wakeAutomatic();
     }
 
     async function checkSession() {
@@ -350,6 +611,7 @@
     async function signout() {
       const epoch = ++sessionEpoch;
       currentUser = null;
+      sessionChecked = true;
       cloudDocs = [];
       setBusy(true);
       setStatus('Signing out…');
@@ -424,25 +686,22 @@
       setBusy(true);
       setStatus('Saving local edits before upload…');
       try {
+        await autoRun;
+        if (!isCurrent(epoch, accountId)) return;
+        const id = selectedOrdinaryId();
+        const state = id && await store.automaticState(accountId, id);
+        if (state?.auto?.enabled && (state.auto.queued || state.auto.flight || state.auto.conflict ||
+            state.doc?.revision !== state.localRevision)) {
+          await editor.transfer(() => store.setAutomatic(accountId, id, true,
+            () => isCurrent(epoch, accountId) && selectedOrdinaryId() === id));
+          if (isCurrent(epoch, accountId)) setStatus('Selected document queued for automatic sync.');
+          return;
+        }
         const prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
         if (!isCurrent(epoch, accountId)) return;
-        const { snapshot, baseRevision, mutationId } = prepared;
+        const { snapshot, mutationId } = prepared;
         setStatus('Uploading selected document…');
-        const res = await requestJson(DOCUMENTS_URL, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Reciter-Account': accountId,
-          },
-          body: JSON.stringify({
-            id: snapshot.id,
-            title: snapshot.title,
-            text: snapshot.text,
-            tags: snapshot.tags,
-            baseRevision,
-            mutationId,
-          }),
-        });
+        const res = await putDocument(accountId, prepared);
         if (!isCurrent(epoch, accountId)) return;
         if (res.status === 401) {
           handleUnauthorized();
@@ -463,10 +722,7 @@
         }
         await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
         if (!isCurrent(epoch, accountId)) return;
-        const existingIndex = cloudDocs.findIndex(item => item.id === remoteDoc.id);
-        const summary = { id: remoteDoc.id, title: remoteDoc.title, revision: remoteDoc.revision };
-        if (existingIndex >= 0) cloudDocs[existingIndex] = summary;
-        else cloudDocs.push(summary);
+        rememberDocument(remoteDoc);
         setStatus('Uploaded "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
       } catch (error) {
         if (!isCurrent(epoch, accountId)) return;
@@ -495,10 +751,9 @@
       setBusy(true);
       setStatus('Downloading cloud document…');
       try {
-        const res = await requestJson(DOCUMENTS_URL + '?id=' + encodeURIComponent(docId), {
-          method: 'GET',
-          headers: { 'X-Reciter-Account': accountId },
-        });
+        await autoRun;
+        if (!isCurrent(epoch, accountId)) return;
+        const res = await getDocument(accountId, docId);
         if (!isCurrent(epoch, accountId)) return;
         if (res.status === 401) {
           handleUnauthorized();
@@ -509,7 +764,7 @@
           return;
         }
         const remoteDoc = sanitizeRemoteDocument(res.data?.document);
-        if (!remoteDoc) {
+        if (!remoteDoc || remoteDoc.id !== docId) {
           setStatus('Cloud returned an invalid document.', true);
           return;
         }
@@ -537,6 +792,29 @@
         checkSession();
       }
     });
+    autoCheckbox.addEventListener('change', changePreference);
+    useCloudBtn.addEventListener('click', useCloudVersion);
+    if (editor) {
+      editor.cloudAccount = () => currentUser?.id;
+      let editorState = '';
+      editor.cloudChanged = () => {
+        renderAutomatic();
+        const state = JSON.stringify([selectedOrdinaryId(), editor.active?.revision, editor.dirty, editor.busy]);
+        if (state !== editorState) {
+          editorState = state;
+          wakeAutomatic();
+        }
+      };
+    }
+    window.addEventListener('online', () => {
+      if (busy || handlingConfirmation) return;
+      if (currentUser) wakeAutomatic();
+      else if (!sessionChecked) {
+        if (panel.open) checkSession();
+        else restoreAutomaticSession();
+      }
+    });
+    window.addEventListener('offline', wakeAutomatic);
     signupBtn.addEventListener('click', signup);
     loginBtn.addEventListener('click', login);
     signoutBtn.addEventListener('click', signout);
@@ -548,13 +826,27 @@
     });
 
     renderAuth();
+    showSignedOutPending();
+
+    async function restoreAutomaticSession() {
+      if (!store || navigator.onLine === false) return;
+      try {
+        if (await store.automaticDocuments() && !busy && !handlingConfirmation) await checkSession();
+      } catch (error) {
+        setStatus(error.message, true);
+      }
+    }
 
     const confirmationToken = extractConfirmationTokenFromUrl();
     if (confirmationToken !== null) {
       handleConfirmationToken(confirmationToken);
+    } else if (panel.open) {
+      checkSession();
+    } else {
+      restoreAutomaticSession();
     }
 
-    return { checkSession, refreshDocuments };
+    return { checkSession, refreshDocuments, playbackStopped: wakeAutomatic };
   }
 
   const api = { mount };

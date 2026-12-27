@@ -97,8 +97,20 @@
   function libraryToken(documents, generation) {
     return JSON.stringify([generation, documents.map(doc => [doc.id, doc.revision]).sort((a, b) => a[0].localeCompare(b[0]))]);
   }
+  function syncMetaPrefix(accountId) {
+    return 'cloud-sync:v1:' + encodeURIComponent(accountId) + ':';
+  }
   function syncMetaKey(accountId, docId) {
-    return 'cloud-sync:v1:' + encodeURIComponent(accountId) + ':' + encodeURIComponent(docId);
+    return syncMetaPrefix(accountId) + encodeURIComponent(docId);
+  }
+  function pendingOwnerKey(docId) {
+    return 'cloud-pending-owner:v1:' + encodeURIComponent(docId);
+  }
+  function ordinary(doc) {
+    return doc && !doc.trashedAt && !doc.learning;
+  }
+  function snapshotOf({ id, title, text, tags, revision }) {
+    return { id, title, text, tags: normalizeTags(tags || []), revision };
   }
   class LibraryStore {
     constructor(Dexie, name = 'reciter-library', options) {
@@ -158,7 +170,7 @@
         return doc;
       });
     }
-    async save(draft) {
+    async save(draft, accountId) {
       return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
         await this.assertGeneration();
         const current = await this.db.documents.get(draft.id);
@@ -166,6 +178,17 @@
         const doc = { ...current, title: draft.title, text: draft.text, tags: normalizeTags(draft.tags ?? current.tags),
           updatedAt: Date.now(), revision: current.revision + 1 };
         await this.db.documents.put(doc);
+        if (accountId && ordinary(doc)) {
+          const key = syncMetaKey(accountId, doc.id);
+          const meta = await this.readSyncMeta(key);
+          const owner = await this.pendingOwner(doc.id);
+          const authorizedRevision = meta.auto?.queued?.revision ?? meta.auto?.flight?.snapshot.revision ?? meta.localRevision;
+          // A local-only edit breaks the chain of revisions authorized by this account.
+          if (meta.auto?.enabled && (!owner || owner === accountId) && authorizedRevision === current.revision) {
+            meta.auto.queued = snapshotOf(doc);
+            await this.writeAutoMeta(accountId, doc.id, meta);
+          }
+        }
         return doc;
       });
     }
@@ -214,6 +237,8 @@
         if (plan.mode === 'replace') {
           documents = backup.documents.map(doc => ({ ...doc,
             revision: Math.max(doc.revision, byId.get(doc.id)?.revision || 0) + 1 }));
+          await this.db.meta.where('key').startsWith('cloud-pending-owner:v1:').delete();
+          await this.db.meta.where('key').startsWith('cloud-sync:v1:').modify(entry => { delete entry.value.auto; });
           await this.db.documents.clear();
           await this.db.documents.bulkAdd(documents);
           await this.db.packages.clear(); await this.db.progress.clear();
@@ -291,6 +316,10 @@
           await this.db.documents.add(copy);
           selectedId = copy.id;
         } else if (action === 'delete') {
+          await this.db.meta.delete(pendingOwnerKey(current.id));
+          const suffix = ':' + encodeURIComponent(current.id);
+          await this.db.meta.where('key').startsWith('cloud-sync:v1:')
+            .and(entry => entry.key.endsWith(suffix)).modify(entry => { delete entry.value.auto; });
           await this.db.documents.delete(current.id);
           await this.db.progress.where('topicId').equals(current.id).delete();
           await this.db.packages.toCollection().modify(pack => { pack.entries = pack.entries.filter(e => e.topicId !== current.id); });
@@ -306,13 +335,103 @@
         return { documents, selectedId };
       });
     }
+    async readSyncMeta(key) {
+      return (await this.db.meta.get(key))?.value || {};
+    }
+    async pendingOwner(docId) {
+      return (await this.db.meta.get(pendingOwnerKey(docId)))?.value;
+    }
+    async writeAutoMeta(accountId, docId, meta) {
+      await this.db.meta.put({ key: syncMetaKey(accountId, docId), value: meta });
+      const key = pendingOwnerKey(docId);
+      if (meta.auto?.queued || meta.auto?.flight) {
+        await this.db.meta.put({ key, value: accountId });
+      } else if (await this.pendingOwner(docId) === accountId) {
+        await this.db.meta.delete(key);
+      }
+    }
+    async automaticDocuments(accountId) {
+      const prefix = accountId ? syncMetaPrefix(accountId) : 'cloud-sync:v1:';
+      const entries = await this.db.meta.where('key').startsWith(prefix)
+        .filter(({ value }) => value.auto?.enabled && (!accountId ||
+          (!value.auto.conflict && (value.auto.queued || value.auto.flight)))).toArray();
+      return accountId ? entries.map(({ key }) => decodeURIComponent(key.slice(prefix.length))) : entries.length > 0;
+    }
+    automaticState(accountId, docId) {
+      return this.db.transaction('r', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const doc = await this.db.documents.get(docId);
+        const meta = await this.readSyncMeta(syncMetaKey(accountId, docId));
+        const owner = await this.pendingOwner(docId);
+        return { ...meta, doc: ordinary(doc) ? doc : null, blocked: Boolean(owner && owner !== accountId) };
+      });
+    }
+    setAutomatic(accountId, docId, enabled, isCurrent) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const doc = await this.db.documents.get(docId);
+        const meta = await this.readSyncMeta(syncMetaKey(accountId, docId));
+        const owner = await this.pendingOwner(docId);
+        if (!isCurrent() || !ordinary(doc)) return;
+        if (enabled && owner && owner !== accountId) {
+          throw new Error('Pending edits belong to another account. Sign in to that account to sync them.');
+        }
+        meta.auto = { ...meta.auto, enabled };
+        if (enabled && meta.localRevision !== doc.revision) meta.auto.queued = snapshotOf(doc);
+        await this.writeAutoMeta(accountId, docId, meta);
+      });
+    }
+    prepareAutomaticUpload(accountId, docId, validate, fingerprint, canSend) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const meta = await this.readSyncMeta(syncMetaKey(accountId, docId));
+        const doc = await this.db.documents.get(docId);
+        if (!canSend() || !ordinary(doc) || !meta.auto?.enabled || meta.auto.conflict ||
+            await this.pendingOwner(docId) !== accountId) return null;
+        if (meta.auto.flight) return meta.auto.flight;
+        const snapshot = meta.auto.queued;
+        if (!snapshot) return null;
+        validate(snapshot);
+        const baseRevision = meta.serverRevision ?? 0;
+        const pending = meta.pending;
+        const mutationId = pending?.payloadFingerprint === fingerprint(snapshot, baseRevision)
+          ? pending.mutationId : newId();
+        // Keep the exact attempted payload until its receipt is recovered, even after a newer local save.
+        const flight = { snapshot, baseRevision, mutationId };
+        meta.auto.flight = flight;
+        await this.writeAutoMeta(accountId, docId, meta);
+        return flight;
+      });
+    }
+    rejectAutomaticUpload(accountId, docId, mutationId) {
+      return this.db.transaction('rw', this.db.meta, async () => {
+        await this.assertGeneration();
+        const meta = await this.readSyncMeta(syncMetaKey(accountId, docId));
+        if (meta.auto?.flight?.mutationId !== mutationId) return;
+        meta.auto.flight = null;
+        await this.writeAutoMeta(accountId, docId, meta);
+      });
+    }
+    markAutomaticConflict(accountId, docId, serverRevision, isCurrent) {
+      return this.db.transaction('rw', this.db.meta, async () => {
+        await this.assertGeneration();
+        const meta = await this.readSyncMeta(syncMetaKey(accountId, docId));
+        if (isCurrent() && meta.auto?.enabled && (meta.serverRevision ?? 0) === serverRevision) {
+          meta.auto.conflict = true;
+          await this.writeAutoMeta(accountId, docId, meta);
+        }
+      });
+    }
     async prepareCloudUpload(accountId, snapshot, makeFingerprint) {
       return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
         await this.assertGeneration();
         const current = await this.db.documents.get(snapshot.id);
         if (!current || current.trashedAt || current.learning || current.revision !== snapshot.revision) throw conflict();
         const key = syncMetaKey(accountId, snapshot.id);
-        const existing = (await this.db.meta.get(key))?.value || {};
+        const existing = await this.readSyncMeta(key);
+        const owner = await this.pendingOwner(snapshot.id);
+        if (owner && owner !== accountId) throw new Error('Pending edits belong to another account.');
+        if (existing.auto?.conflict) throw new Error('Resolve the automatic sync conflict before uploading.');
         const serverRevision = Number.isSafeInteger(existing.serverRevision) && existing.serverRevision >= 0 ? existing.serverRevision : 0;
         const baseRevision = serverRevision;
         const payloadFingerprint = makeFingerprint(snapshot, baseRevision);
@@ -322,10 +441,14 @@
           && pending.localRevision === snapshot.revision
           && pending.baseRevision === baseRevision
           && pending.payloadFingerprint === payloadFingerprint;
-        const mutationId = reuse ? pending.mutationId : newId();
+        const flight = existing.auto?.flight;
+        const replay = flight && flight.baseRevision === baseRevision
+          && makeFingerprint(flight.snapshot, baseRevision) === payloadFingerprint;
+        const mutationId = replay ? flight.mutationId : reuse ? pending.mutationId : newId();
         await this.db.meta.put({
           key,
           value: {
+            ...existing,
             serverRevision,
             localRevision: Number.isSafeInteger(existing.localRevision) ? existing.localRevision : null,
             pending: {
@@ -348,22 +471,37 @@
         const nextServerRevision = Math.max(currentServerRevision, serverRevision);
         const pending = existing.pending && existing.pending.mutationId === mutationId ? null : (existing.pending || null);
         const nextLocalRevision = serverRevision >= currentServerRevision ? localRevision : (existing.localRevision ?? null);
-        await this.db.meta.put({
-          key,
-          value: {
-            serverRevision: nextServerRevision,
-            localRevision: nextLocalRevision,
-            pending,
-          },
+        const auto = existing.auto;
+        if (auto?.flight?.mutationId === mutationId) auto.flight = null;
+        if (auto?.queued?.revision === localRevision && serverRevision >= currentServerRevision) auto.queued = null;
+        await this.writeAutoMeta(accountId, docId, {
+          ...existing, serverRevision: nextServerRevision, localRevision: nextLocalRevision, pending,
         });
       });
     }
-    async applyCloudDownload(accountId, remoteDoc) {
+    async applyCloudDownload(accountId, remoteDoc, automatic) {
       return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
         await this.assertGeneration();
         const key = syncMetaKey(accountId, remoteDoc.id);
         const existing = await this.db.documents.get(remoteDoc.id);
         const syncMeta = (await this.db.meta.get(key))?.value || null;
+        if (automatic) {
+          if (!ordinary(existing) || !syncMeta?.auto?.enabled || !automatic.canApply()
+              || existing.revision !== automatic.localRevision) return { status: 'deferred' };
+          if (automatic.resolve) {
+            if (!syncMeta.auto.conflict) return { status: 'deferred' };
+          } else if (syncMeta.auto.conflict || syncMeta.auto.queued || syncMeta.auto.flight
+              || syncMeta.localRevision !== existing.revision || remoteDoc.revision <= syncMeta.serverRevision) {
+            return { status: 'deferred' };
+          }
+        } else if (syncMeta?.auto?.conflict || syncMeta?.auto?.queued || syncMeta?.auto?.flight) {
+          return { status: 'conflict', reason: 'Automatic sync has pending local changes.' };
+        }
+        const owner = await this.pendingOwner(remoteDoc.id);
+        if (automatic && !automatic.canApply()) return { status: 'deferred' };
+        if (owner && owner !== accountId) {
+          return { status: 'conflict', reason: 'Pending edits belong to another account.' };
+        }
         if (Number.isSafeInteger(syncMeta?.serverRevision) && remoteDoc.revision < syncMeta.serverRevision) {
           return {
             status: 'conflict',
@@ -393,7 +531,7 @@
           });
           return { status: 'created', documents: await this.list(), selectedId: doc.id, document: doc };
         }
-        if (existing.trashedAt || existing.learning || !syncMeta || syncMeta.localRevision !== existing.revision) {
+        if (!ordinary(existing) || (!automatic?.resolve && syncMeta?.localRevision !== existing.revision)) {
           return {
             status: 'conflict',
             reason: existing.trashedAt
@@ -413,9 +551,9 @@
         };
         await this.db.documents.put(doc);
         await this.db.meta.put({ key: 'selected', value: doc.id });
-        await this.db.meta.put({
-          key,
-          value: { serverRevision: remoteDoc.revision, localRevision: doc.revision, pending: null },
+        await this.writeAutoMeta(accountId, doc.id, {
+          ...syncMeta, serverRevision: remoteDoc.revision, localRevision: doc.revision, pending: null,
+          ...(syncMeta?.auto ? { auto: { enabled: syncMeta.auto.enabled } } : {}),
         });
         return { status: 'updated', documents: await this.list(), selectedId: doc.id, document: doc };
       });
@@ -429,7 +567,7 @@
       this.active = null; this.editVersion = 0; this.savedVersion = 0;
       this.busy = false; this.saving = null; this.state = 'loading'; this.loadVersion = 0;
     }
-    emit() { this.changed(this); }
+    emit() { this.changed(this); this.cloudChanged?.(); }
     get dirty() { return this.editVersion !== this.savedVersion; }
     async initialize(text) {
       const result = await this.store.initialize(text);
@@ -440,6 +578,8 @@
     }
     edit(fields) {
       if (this.busy || !this.active?.id || this.active.trashedAt) return;
+      const accountId = this.cloudAccount?.();
+      this.editAccount = !this.dirty || this.editAccount === accountId ? accountId : null;
       Object.assign(this.active, fields);
       this.editVersion++; this.state = 'saving'; this.emit();
       return this.flush();
@@ -452,7 +592,7 @@
         try {
           while (this.dirty) {
             const version = this.editVersion;
-            const doc = await this.store.save({ ...this.active });
+            const doc = await this.store.save({ ...this.active }, this.editAccount);
             this.active.revision = doc.revision; this.active.updatedAt = doc.updatedAt;
             this.savedVersion = version;
             this.documents = this.documents.map(item => item.id === doc.id ? doc : item);
@@ -524,13 +664,7 @@
         if (!active) throw new Error('Select a document before uploading.');
         if (active.trashedAt) throw new Error('Restore this document from Trash before uploading.');
         if (active.learning) throw new Error('Daily learning package topics cannot be uploaded.');
-        const snapshot = {
-          id: active.id,
-          title: active.title,
-          text: active.text,
-          tags: normalizeTags(active.tags || []),
-          revision: active.revision,
-        };
+        const snapshot = snapshotOf(active);
         validateSnapshot(snapshot);
         const prepared = await this.store.prepareCloudUpload(accountId, snapshot, makeFingerprint);
         return { ...prepared, snapshot };
@@ -539,9 +673,13 @@
     finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
       return this.store.finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId);
     }
-    applyCloudDownload(accountId, remoteDoc) {
+    applyCloudDownload(accountId, remoteDoc, automatic) {
+      if (automatic && (this.busy || this.active?.id !== remoteDoc.id || (!automatic.resolve && this.dirty))) {
+        return Promise.resolve({ status: 'deferred' });
+      }
       return this.transfer(async () => {
-        const result = await this.store.applyCloudDownload(accountId, remoteDoc);
+        const result = await this.store.applyCloudDownload(accountId, remoteDoc,
+          automatic && { ...automatic, localRevision: this.active.revision });
         if (result.status === 'created' || result.status === 'updated') {
           this.documents = result.documents;
           const active = this.documents.find(doc => doc.id === result.selectedId);
