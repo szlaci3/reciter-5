@@ -355,72 +355,80 @@
     }
 
     async function runAutoUpload(epoch, accountId, docId) {
-      const meta = await editor.getCloudSyncMeta(accountId, docId);
-      if (!isCurrent(epoch, accountId) || !meta.autoSync || meta.conflict) return;
-      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
-        setStatus('Sync pending (offline). Local edits are saved and will retry when online.');
-        return;
-      }
-      setStatus('Syncing changes automatically…');
-      let prepared;
-      try {
-        prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
-      } catch (error) {
+      let followUpPending = true;
+      while (followUpPending) {
+        followUpPending = false;
+        const meta = await editor.getCloudSyncMeta(accountId, docId);
+        if (!isCurrent(epoch, accountId) || editor?.active?.id !== docId || !meta.autoSync || meta.conflict) return;
+        if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+          setStatus('Sync pending (offline). Local edits are saved and will retry when online.');
+          return;
+        }
+        setStatus('Syncing changes automatically…');
+        let prepared;
+        try {
+          prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
+        } catch (error) {
+          if (!isCurrent(epoch, accountId)) return;
+          setStatus('Sync pending: ' + (error.message || 'Could not prepare upload.'), true);
+          return;
+        }
         if (!isCurrent(epoch, accountId)) return;
-        setStatus('Sync pending: ' + (error.message || 'Could not prepare upload.'), true);
-        return;
+        const { snapshot, baseRevision, mutationId, replayingPending } = prepared;
+        const res = await requestJson(DOCUMENTS_URL, {
+          method: 'PUT',
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Reciter-Account': accountId,
+          },
+          body: JSON.stringify({
+            id: snapshot.id,
+            title: snapshot.title,
+            text: snapshot.text,
+            tags: snapshot.tags,
+            baseRevision,
+            mutationId,
+          }),
+        });
+        if (!isCurrent(epoch, accountId)) return;
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (res.status === 409) {
+          await recordConflict(
+            epoch,
+            accountId,
+            snapshot.id,
+            res.data?.error || 'This document has a newer revision in the cloud.',
+            replayingPending ? (editor?.active?.revision ?? snapshot.revision) : snapshot.revision
+          );
+          return;
+        }
+        if (!res.ok) {
+          setStatus('Sync pending: ' + (res.data?.error || 'Cloud service unavailable. Will retry automatically.'), true);
+          return;
+        }
+        const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+        if (!remoteDoc || remoteDoc.id !== snapshot.id) {
+          setStatus('Sync pending: Cloud returned an unexpected document response.', true);
+          return;
+        }
+        await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
+        if (!isCurrent(epoch, accountId)) return;
+        updateCloudDocSummary(remoteDoc);
+        await loadActiveSyncMeta();
+        if (editor?.active?.id === snapshot.id && editor.active.revision !== snapshot.revision) {
+          if (replayingPending) {
+            followUpPending = true;
+            continue;
+          }
+          autoSyncQueued = true;
+          setStatus('Sync pending: newer local edit saved.');
+          return;
+        }
+        setStatus('Automatically synced "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
       }
-      if (!isCurrent(epoch, accountId)) return;
-      const { snapshot, baseRevision, mutationId } = prepared;
-      const res = await requestJson(DOCUMENTS_URL, {
-        method: 'PUT',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Reciter-Account': accountId,
-        },
-        body: JSON.stringify({
-          id: snapshot.id,
-          title: snapshot.title,
-          text: snapshot.text,
-          tags: snapshot.tags,
-          baseRevision,
-          mutationId,
-        }),
-      });
-      if (!isCurrent(epoch, accountId)) return;
-      if (res.status === 401) {
-        handleUnauthorized();
-        return;
-      }
-      if (res.status === 409) {
-        await recordConflict(
-          epoch,
-          accountId,
-          snapshot.id,
-          res.data?.error || 'This document has a newer revision in the cloud.',
-          snapshot.revision
-        );
-        return;
-      }
-      if (!res.ok) {
-        setStatus('Sync pending: ' + (res.data?.error || 'Cloud service unavailable. Will retry automatically.'), true);
-        return;
-      }
-      const remoteDoc = sanitizeRemoteDocument(res.data?.document);
-      if (!remoteDoc || remoteDoc.id !== snapshot.id) {
-        setStatus('Sync pending: Cloud returned an unexpected document response.', true);
-        return;
-      }
-      await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
-      if (!isCurrent(epoch, accountId)) return;
-      updateCloudDocSummary(remoteDoc);
-      await loadActiveSyncMeta();
-      if (editor?.active?.id === snapshot.id && editor.active.revision !== snapshot.revision) {
-        autoSyncQueued = true;
-        setStatus('Sync pending: newer local edit saved.');
-        return;
-      }
-      setStatus('Automatically synced "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
     }
 
     async function runAutoPull(epoch, accountId, docId, meta) {
@@ -750,48 +758,54 @@
       setBusy(true);
       setStatus('Saving local edits before upload…');
       try {
-        const prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
-        if (!isCurrent(epoch, accountId)) return;
-        const { snapshot, baseRevision, mutationId } = prepared;
-        setStatus('Uploading selected document…');
-        const res = await requestJson(DOCUMENTS_URL, {
-          method: 'PUT',
-          headers: {
-            'Content-Type': 'application/json',
-            'X-Reciter-Account': accountId,
-          },
-          body: JSON.stringify({
-            id: snapshot.id,
-            title: snapshot.title,
-            text: snapshot.text,
-            tags: snapshot.tags,
-            baseRevision,
-            mutationId,
-          }),
-        });
-        if (!isCurrent(epoch, accountId)) return;
-        if (res.status === 401) {
-          handleUnauthorized();
-          return;
+        while (true) {
+          const prepared = await editor.prepareCloudUpload(accountId, validateSnapshot, makePayloadFingerprint);
+          if (!isCurrent(epoch, accountId)) return;
+          const { snapshot, baseRevision, mutationId, replayingPending } = prepared;
+          setStatus('Uploading selected document…');
+          const res = await requestJson(DOCUMENTS_URL, {
+            method: 'PUT',
+            headers: {
+              'Content-Type': 'application/json',
+              'X-Reciter-Account': accountId,
+            },
+            body: JSON.stringify({
+              id: snapshot.id,
+              title: snapshot.title,
+              text: snapshot.text,
+              tags: snapshot.tags,
+              baseRevision,
+              mutationId,
+            }),
+          });
+          if (!isCurrent(epoch, accountId)) return;
+          if (res.status === 401) {
+            handleUnauthorized();
+            return;
+          }
+          if (res.status === 409) {
+            setStatus('Upload conflict: this document has a newer revision in the cloud. Both copies were left untouched.', true);
+            return;
+          }
+          if (!res.ok) {
+            setStatus(res.data?.error || 'Could not upload the selected document.', true);
+            return;
+          }
+          const remoteDoc = sanitizeRemoteDocument(res.data?.document);
+          if (!remoteDoc || remoteDoc.id !== snapshot.id) {
+            setStatus('Cloud returned an unexpected document response.', true);
+            return;
+          }
+          await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
+          if (!isCurrent(epoch, accountId)) return;
+          updateCloudDocSummary(remoteDoc);
+          await loadActiveSyncMeta();
+          if (replayingPending && editor?.active?.id === snapshot.id && editor.active.revision !== snapshot.revision) {
+            continue;
+          }
+          setStatus('Uploaded "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
+          break;
         }
-        if (res.status === 409) {
-          setStatus('Upload conflict: this document has a newer revision in the cloud. Both copies were left untouched.', true);
-          return;
-        }
-        if (!res.ok) {
-          setStatus(res.data?.error || 'Could not upload the selected document.', true);
-          return;
-        }
-        const remoteDoc = sanitizeRemoteDocument(res.data?.document);
-        if (!remoteDoc || remoteDoc.id !== snapshot.id) {
-          setStatus('Cloud returned an unexpected document response.', true);
-          return;
-        }
-        await editor.finishCloudUpload(accountId, snapshot.id, snapshot.revision, remoteDoc.revision, mutationId);
-        if (!isCurrent(epoch, accountId)) return;
-        updateCloudDocSummary(remoteDoc);
-        await loadActiveSyncMeta();
-        setStatus('Uploaded "' + snapshot.title + '" (cloud revision ' + remoteDoc.revision + ').');
       } catch (error) {
         if (!isCurrent(epoch, accountId)) return;
         setStatus(error.message || 'Upload failed.', true);
@@ -952,7 +966,18 @@
     }
 
     function handleOnline() {
-      if (!currentUser || !editor || !isOrdinaryActive()) return;
+      if (!editor || handlingConfirmation) return;
+      if (!currentUser) {
+        if (!sessionChecked && !busy && typeof editor.hasAnyCloudAutoSync === 'function') {
+          editor.hasAnyCloudAutoSync().then(hasAny => {
+            if (hasAny && !currentUser && !sessionChecked && !handlingConfirmation && !busy) {
+              checkSession();
+            }
+          }).catch(() => {});
+        }
+        return;
+      }
+      if (!isOrdinaryActive()) return;
       reconcileSelectedDocument({ reason: 'online' });
     }
 

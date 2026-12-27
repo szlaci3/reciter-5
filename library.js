@@ -111,6 +111,24 @@
       conflict: value.conflict && typeof value.conflict === 'object' ? value.conflict : null,
     };
   }
+  function hasReplayablePending(pending, docId, serverRevision) {
+    return Boolean(
+      pending
+      && typeof pending === 'object'
+      && typeof pending.mutationId === 'string'
+      && pending.mutationId.trim()
+      && pending.baseRevision === serverRevision
+      && Number.isSafeInteger(pending.localRevision)
+      && pending.localRevision >= 1
+      && pending.snapshot
+      && typeof pending.snapshot === 'object'
+      && pending.snapshot.id === docId
+      && typeof pending.snapshot.title === 'string'
+      && typeof pending.snapshot.text === 'string'
+      && Array.isArray(pending.snapshot.tags)
+      && pending.snapshot.tags.every(tag => typeof tag === 'string')
+    );
+  }
   class LibraryStore {
     constructor(Dexie, name = 'reciter-library', options) {
       this.db = new Dexie(name, options);
@@ -369,7 +387,44 @@
           && pending.localRevision === snapshot.revision
           && pending.baseRevision === baseRevision
           && pending.payloadFingerprint === payloadFingerprint;
-        const mutationId = reuse ? pending.mutationId : newId();
+        if (reuse) {
+          if (!hasReplayablePending(pending, snapshot.id, serverRevision)) {
+            await this.db.meta.put({
+              key,
+              value: {
+                serverRevision,
+                localRevision: existing.localRevision,
+                autoSync: existing.autoSync,
+                conflict: existing.conflict,
+                pending: {
+                  ...pending,
+                  snapshot: {
+                    id: snapshot.id,
+                    title: snapshot.title,
+                    text: snapshot.text,
+                    tags: [...snapshot.tags],
+                  },
+                },
+              },
+            });
+          }
+          return { baseRevision, mutationId: pending.mutationId, replayingPending: false };
+        }
+        if (hasReplayablePending(pending, snapshot.id, serverRevision)) {
+          return {
+            baseRevision: pending.baseRevision,
+            mutationId: pending.mutationId,
+            replayingPending: true,
+            snapshot: {
+              id: pending.snapshot.id,
+              title: pending.snapshot.title,
+              text: pending.snapshot.text,
+              tags: [...pending.snapshot.tags],
+              revision: pending.localRevision,
+            },
+          };
+        }
+        const mutationId = newId();
         await this.db.meta.put({
           key,
           value: {
@@ -382,10 +437,16 @@
               baseRevision,
               localRevision: snapshot.revision,
               payloadFingerprint,
+              snapshot: {
+                id: snapshot.id,
+                title: snapshot.title,
+                text: snapshot.text,
+                tags: [...snapshot.tags],
+              },
             },
           },
         });
-        return { baseRevision, mutationId };
+        return { baseRevision, mutationId, replayingPending: false };
       });
     }
     async finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
@@ -600,7 +661,7 @@
         };
         validateSnapshot(snapshot);
         const prepared = await this.store.prepareCloudUpload(accountId, snapshot, makeFingerprint);
-        return { ...prepared, snapshot };
+        return { snapshot, ...prepared };
       });
     }
     finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
