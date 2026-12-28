@@ -97,6 +97,38 @@
   function libraryToken(documents, generation) {
     return JSON.stringify([generation, documents.map(doc => [doc.id, doc.revision]).sort((a, b) => a[0].localeCompare(b[0]))]);
   }
+  function syncMetaKey(accountId, docId) {
+    return 'cloud-sync:v1:' + encodeURIComponent(accountId) + ':' + encodeURIComponent(docId);
+  }
+  const SYNC_META_PREFIX = 'cloud-sync:v1:';
+  function normalizeSyncMeta(raw) {
+    const value = raw && typeof raw === 'object' ? raw : {};
+    return {
+      serverRevision: Number.isSafeInteger(value.serverRevision) && value.serverRevision >= 0 ? value.serverRevision : 0,
+      localRevision: Number.isSafeInteger(value.localRevision) ? value.localRevision : null,
+      pending: value.pending && typeof value.pending === 'object' ? value.pending : null,
+      autoSync: value.autoSync === true,
+      conflict: value.conflict && typeof value.conflict === 'object' ? value.conflict : null,
+    };
+  }
+  function hasReplayablePending(pending, docId, serverRevision) {
+    return Boolean(
+      pending
+      && typeof pending === 'object'
+      && typeof pending.mutationId === 'string'
+      && pending.mutationId.trim()
+      && pending.baseRevision === serverRevision
+      && Number.isSafeInteger(pending.localRevision)
+      && pending.localRevision >= 1
+      && pending.snapshot
+      && typeof pending.snapshot === 'object'
+      && pending.snapshot.id === docId
+      && typeof pending.snapshot.title === 'string'
+      && typeof pending.snapshot.text === 'string'
+      && Array.isArray(pending.snapshot.tags)
+      && pending.snapshot.tags.every(tag => typeof tag === 'string')
+    );
+  }
   class LibraryStore {
     constructor(Dexie, name = 'reciter-library', options) {
       this.db = new Dexie(name, options);
@@ -123,11 +155,100 @@
         }
         await this.db.meta.put({ key: 'initial-document-v1', value: true });
       });
-      this.generation = (await this.db.meta.get('generation'))?.value || null;
-      const documents = await this.list();
-      const selected = await this.db.meta.get('selected');
-      return { documents, selectedId: documents.some(doc => doc.id === selected?.value)
-        ? selected.value : documents.find(doc => !doc.trashedAt)?.id };
+      return this.changeAccount(null, true);
+    }
+    // Keep only the active account's rows in documents so search, Trash,
+    // playback and backup all see the same library. Swap atomically with
+    // the generation fence used by saves and imports in other tabs.
+    async changeAccount(accountId, startup = false) {
+      const { documents, meta } = this.db;
+      const result = await this.db.transaction('rw', documents, meta, async () => {
+        if (!startup) await this.assertGeneration();
+        const previous = (await meta.get('active-account'))?.value || null;
+        const shelf = id => 'account-documents:' + encodeURIComponent(id);
+        const selection = id => 'account-selection:' + JSON.stringify(id);
+        let selected = (await meta.get('selected'))?.value;
+        const rows = (await this.list()).filter(doc => !doc.learning);
+        let changed = previous !== accountId;
+        if (previous && changed) {
+          const shared = new Map((await meta.get('device-revisions'))?.value);
+          const outgoing = [];
+          for (const doc of rows) {
+            if (shared.get(doc.id) === doc.revision && !await meta.get(syncMetaKey(previous, doc.id))) continue;
+            outgoing.push(doc);
+          }
+          await meta.put({ key: shelf(previous), value: outgoing });
+          await documents.bulkDelete(outgoing.map(doc => doc.id));
+        } else if (!previous) {
+          // A legacy row can have metadata for several accounts. Revision
+          // counters alone cannot identify the author of a later edit.
+          const owners = new Map();
+          for (const { key, value } of await meta.where('key').startsWith(SYNC_META_PREFIX).toArray()) {
+            const [account, id] = key.slice(SYNC_META_PREFIX.length).split(':').map(decodeURIComponent);
+            if (!owners.has(id)) owners.set(id, []);
+            owners.get(id).push({ account, pending: value?.pending });
+          }
+          const migrated = new Map();
+          for (const doc of rows) {
+            const claims = owners.get(doc.id);
+            if (!claims) continue;
+            changed = true;
+            await documents.delete(doc.id);
+            const matches = claims.filter(({ pending }) => pending?.localRevision === doc.revision &&
+              pending.payloadFingerprint === JSON.stringify({ id: doc.id, title: doc.title, text: doc.text,
+                tags: doc.tags, baseRevision: pending.baseRevision }));
+            const owner = claims.length === 1 ? claims[0] : matches.length === 1 ? matches[0] : null;
+            if (!owner) {
+              await meta.put({ key: 'recovery:' + newId(), value: doc });
+            }
+            for (const claim of claims) {
+              let copy = doc;
+              if (claim !== owner) {
+                const p = claim.pending;
+                if (!hasReplayablePending(p, doc.id, p?.baseRevision)) continue;
+                copy = { ...doc, title: p.snapshot.title, text: p.snapshot.text, tags: p.snapshot.tags, revision: p.localRevision };
+              }
+              const key = shelf(claim.account);
+              if (!migrated.has(key)) migrated.set(key, (await meta.get(key))?.value || []);
+              migrated.get(key).push(copy);
+              if (doc.id === selected) await meta.put({ key: selection(claim.account), value: selected });
+            }
+          }
+          for (const [key, value] of migrated) await meta.put({ key, value });
+        }
+        if (changed) {
+          await meta.put({ key: selection(previous), value: selected });
+          selected = (await meta.get(selection(accountId)))?.value;
+          if (accountId) {
+            const incoming = (await meta.get(shelf(accountId)))?.value || [];
+            const device = (await this.list()).filter(doc => !doc.learning);
+            await meta.put({ key: 'device-revisions', value: device.map(doc => [doc.id, doc.revision]) });
+            await documents.bulkAdd(incoming);
+            await meta.delete(shelf(accountId));
+            selected ??= incoming.find(doc => !doc.trashedAt)?.id;
+          }
+          await meta.put({ key: 'active-account', value: accountId });
+          await meta.put({ key: 'generation', value: newId() });
+        }
+        const list = await this.list();
+        const selectedId = list.some(doc => doc.id === selected) ? selected : list.find(doc => !doc.trashedAt)?.id;
+        if (changed) await meta.put({ key: 'selected', value: selectedId });
+        return { documents: list, selectedId, generation: (await meta.get('generation'))?.value || null,
+          recovery: !!await meta.where('key').startsWith('recovery:').count() };
+      });
+      this.generation = result.generation;
+      this.accountId = accountId;
+      this.hasRecovery = result.recovery;
+      return result;
+    }
+    async recoveryBackup() {
+      return this.db.transaction('r', this.db.meta, async () => {
+        await this.assertGeneration();
+        if (this.accountId) throw new Error('Sign out before recovery.');
+        const rows = await this.db.meta.where('key').startsWith('recovery:').toArray();
+        return { format: 'reciter-library', version: 1, schemaVersion: 3, exportedAt: Date.now(),
+          selectedId: null, documents: rows.map(row => ({ ...row.value, id: newId() })), packages: [], progress: [] };
+      });
     }
     async assertGeneration() {
       if (((await this.db.meta.get('generation'))?.value || null) !== this.generation) {
@@ -303,6 +424,223 @@
         return { documents, selectedId };
       });
     }
+    async getCloudSyncMeta(accountId, docId) {
+      const raw = (await this.db.meta.get(syncMetaKey(accountId, docId)))?.value;
+      return normalizeSyncMeta(raw);
+    }
+    async hasAnyCloudAutoSync() {
+      const entries = await this.db.meta.toArray();
+      return entries.some(item => typeof item?.key === 'string'
+        && item.key.startsWith(SYNC_META_PREFIX)
+        && item.value?.autoSync === true);
+    }
+    async setCloudAutoSync(accountId, docId, enabled) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        if (enabled) {
+          const current = await this.db.documents.get(docId);
+          if (!current || current.trashedAt || current.learning) {
+            throw new Error('Only ordinary active documents can use automatic cloud sync.');
+          }
+        }
+        const key = syncMetaKey(accountId, docId);
+        const existing = normalizeSyncMeta((await this.db.meta.get(key))?.value);
+        const next = { ...existing, autoSync: Boolean(enabled) };
+        await this.db.meta.put({ key, value: next });
+        return next;
+      });
+    }
+    async setCloudConflict(accountId, docId, conflictInfo) {
+      return this.db.transaction('rw', this.db.meta, async () => {
+        await this.assertGeneration();
+        const key = syncMetaKey(accountId, docId);
+        const existing = normalizeSyncMeta((await this.db.meta.get(key))?.value);
+        const next = { ...existing, conflict: conflictInfo || null };
+        await this.db.meta.put({ key, value: next });
+        return next;
+      });
+    }
+    async prepareCloudUpload(accountId, snapshot, makeFingerprint) {
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const current = await this.db.documents.get(snapshot.id);
+        if (!current || current.trashedAt || current.learning || current.revision !== snapshot.revision) throw conflict();
+        const key = syncMetaKey(accountId, snapshot.id);
+        const existing = normalizeSyncMeta((await this.db.meta.get(key))?.value);
+        const serverRevision = existing.serverRevision;
+        const baseRevision = serverRevision;
+        const payloadFingerprint = makeFingerprint(snapshot, baseRevision);
+        const pending = existing.pending;
+        const reuse = pending
+          && typeof pending.mutationId === 'string' && pending.mutationId.trim()
+          && pending.localRevision === snapshot.revision
+          && pending.baseRevision === baseRevision
+          && pending.payloadFingerprint === payloadFingerprint;
+        if (reuse) {
+          if (!hasReplayablePending(pending, snapshot.id, serverRevision)) {
+            await this.db.meta.put({
+              key,
+              value: {
+                serverRevision,
+                localRevision: existing.localRevision,
+                autoSync: existing.autoSync,
+                conflict: existing.conflict,
+                pending: {
+                  ...pending,
+                  snapshot: {
+                    id: snapshot.id,
+                    title: snapshot.title,
+                    text: snapshot.text,
+                    tags: [...snapshot.tags],
+                  },
+                },
+              },
+            });
+          }
+          return { baseRevision, mutationId: pending.mutationId, replayingPending: false };
+        }
+        if (hasReplayablePending(pending, snapshot.id, serverRevision)) {
+          return {
+            baseRevision: pending.baseRevision,
+            mutationId: pending.mutationId,
+            replayingPending: true,
+            snapshot: {
+              id: pending.snapshot.id,
+              title: pending.snapshot.title,
+              text: pending.snapshot.text,
+              tags: [...pending.snapshot.tags],
+              revision: pending.localRevision,
+            },
+          };
+        }
+        const mutationId = newId();
+        await this.db.meta.put({
+          key,
+          value: {
+            serverRevision,
+            localRevision: existing.localRevision,
+            autoSync: existing.autoSync,
+            conflict: existing.conflict,
+            pending: {
+              mutationId,
+              baseRevision,
+              localRevision: snapshot.revision,
+              payloadFingerprint,
+              snapshot: {
+                id: snapshot.id,
+                title: snapshot.title,
+                text: snapshot.text,
+                tags: [...snapshot.tags],
+              },
+            },
+          },
+        });
+        return { baseRevision, mutationId, replayingPending: false };
+      });
+    }
+    async finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
+      return this.db.transaction('rw', this.db.meta, async () => {
+        await this.assertGeneration();
+        const key = syncMetaKey(accountId, docId);
+        const existing = normalizeSyncMeta((await this.db.meta.get(key))?.value);
+        const currentServerRevision = existing.serverRevision;
+        const nextServerRevision = Math.max(currentServerRevision, serverRevision);
+        const isCurrentPending = Boolean(existing.pending && existing.pending.mutationId === mutationId);
+        const pending = isCurrentPending ? null : existing.pending;
+        const advance = serverRevision > currentServerRevision || isCurrentPending;
+        const nextLocalRevision = advance ? localRevision : existing.localRevision;
+        const nextConflict = advance ? null : existing.conflict;
+        await this.db.meta.put({
+          key,
+          value: {
+            serverRevision: nextServerRevision,
+            localRevision: nextLocalRevision,
+            autoSync: existing.autoSync,
+            conflict: nextConflict,
+            pending,
+          },
+        });
+      });
+    }
+    async applyCloudDownload(accountId, remoteDoc, options = {}) {
+      const force = Boolean(options?.force);
+      return this.db.transaction('rw', this.db.documents, this.db.meta, async () => {
+        await this.assertGeneration();
+        const key = syncMetaKey(accountId, remoteDoc.id);
+        const existing = await this.db.documents.get(remoteDoc.id);
+        const rawMeta = (await this.db.meta.get(key))?.value || null;
+        const syncMeta = normalizeSyncMeta(rawMeta);
+        if (options.missingOnly && (existing || syncMeta.pending || syncMeta.conflict)) return { status: 'skipped' };
+        if (!force && Number.isSafeInteger(rawMeta?.serverRevision) && remoteDoc.revision < rawMeta.serverRevision) {
+          return {
+            status: 'conflict',
+            reason: 'A newer cloud revision is already recorded for this document.',
+          };
+        }
+        const tags = normalizeTags(remoteDoc.tags || []);
+        if (!existing) {
+          const now = Date.now();
+          const list = await this.list();
+          const doc = {
+            id: remoteDoc.id,
+            title: remoteDoc.title,
+            text: remoteDoc.text,
+            color: colorFor(list),
+            createdAt: now,
+            updatedAt: now,
+            revision: 1,
+            tags,
+            trashedAt: null,
+          };
+          await this.db.documents.add(doc);
+          const selectedId = options.missingOnly && list.length
+            ? (await this.db.meta.get('selected'))?.value || doc.id : doc.id;
+          await this.db.meta.put({ key: 'selected', value: selectedId });
+          await this.db.meta.put({
+            key,
+            value: {
+              serverRevision: remoteDoc.revision,
+              localRevision: doc.revision,
+              autoSync: syncMeta.autoSync,
+              conflict: null,
+              pending: null,
+            },
+          });
+          return { status: 'created', documents: await this.list(), selectedId, document: doc };
+        }
+        if (existing.trashedAt || existing.learning || (!force && (!rawMeta || syncMeta.localRevision !== existing.revision))) {
+          return {
+            status: 'conflict',
+            reason: existing.trashedAt
+              ? 'A matching local document is in Trash.'
+              : existing.learning
+                ? 'A matching local document is a managed learning package topic.'
+                : 'The local copy has unsynced changes or was not previously synced with this account.',
+          };
+        }
+        const doc = {
+          ...existing,
+          title: remoteDoc.title,
+          text: remoteDoc.text,
+          tags,
+          updatedAt: Date.now(),
+          revision: existing.revision + 1,
+        };
+        await this.db.documents.put(doc);
+        await this.db.meta.put({ key: 'selected', value: doc.id });
+        await this.db.meta.put({
+          key,
+          value: {
+            serverRevision: remoteDoc.revision,
+            localRevision: doc.revision,
+            autoSync: syncMeta.autoSync,
+            conflict: null,
+            pending: null,
+          },
+        });
+        return { status: 'updated', documents: await this.list(), selectedId: doc.id, document: doc };
+      });
+    }
   }
   // Serialize saves and navigation. A failed save leaves the draft in memory.
   learning?.install(LibraryStore, newId);
@@ -312,7 +650,7 @@
       this.active = null; this.editVersion = 0; this.savedVersion = 0;
       this.busy = false; this.saving = null; this.state = 'loading'; this.loadVersion = 0;
     }
-    emit() { this.changed(this); }
+    emit() { this.changed(this); this.onStateChange?.(this); }
     get dirty() { return this.editVersion !== this.savedVersion; }
     async initialize(text) {
       const result = await this.store.initialize(text);
@@ -320,6 +658,20 @@
       const active = this.documents.find(doc => doc.id === result.selectedId);
       this.active = active ? { ...active } : null;
       this.state = 'saved'; this.emit();
+    }
+    async changeAccount(accountId) {
+      if (this.store.accountId === accountId) return;
+      while (this.busy) await new Promise(resolve => setTimeout(resolve, 10));
+      return this.transfer(async () => {
+        const result = await this.store.changeAccount(accountId);
+        this.documents = result.documents;
+        const active = this.documents.find(doc => doc.id === result.selectedId);
+        this.active = active ? { ...active } : null;
+        this.editVersion = this.savedVersion = 0;
+        this.loadVersion++;
+        this.state = 'saved'; this.error = null;
+        this.onAccountChange?.();
+      });
     }
     edit(fields) {
       if (this.busy || !this.active?.id || this.active.trashedAt) return;
@@ -339,6 +691,7 @@
             this.active.revision = doc.revision; this.active.updatedAt = doc.updatedAt;
             this.savedVersion = version;
             this.documents = this.documents.map(item => item.id === doc.id ? doc : item);
+            this.onLocalSave?.(doc);
           }
           this.state = 'saved'; this.error = null;
           return true;
@@ -400,6 +753,52 @@
       } catch (error) {
         this.state = 'error'; this.error = error; return false;
       } finally { this.busy = false; this.emit(); }
+    }
+    prepareCloudUpload(accountId, validateSnapshot, makeFingerprint) {
+      return this.transfer(async () => {
+        const active = this.active;
+        if (!active) throw new Error('Select a document before uploading.');
+        if (active.trashedAt) throw new Error('Restore this document from Trash before uploading.');
+        if (active.learning) throw new Error('Daily learning package topics cannot be uploaded.');
+        const snapshot = {
+          id: active.id,
+          title: active.title,
+          text: active.text,
+          tags: normalizeTags(active.tags || []),
+          revision: active.revision,
+        };
+        validateSnapshot(snapshot);
+        const prepared = await this.store.prepareCloudUpload(accountId, snapshot, makeFingerprint);
+        return { snapshot, ...prepared };
+      });
+    }
+    finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId) {
+      return this.store.finishCloudUpload(accountId, docId, localRevision, serverRevision, mutationId);
+    }
+    getCloudSyncMeta(accountId, docId) {
+      return this.store.getCloudSyncMeta(accountId, docId);
+    }
+    hasAnyCloudAutoSync() {
+      return this.store.hasAnyCloudAutoSync();
+    }
+    setCloudAutoSync(accountId, docId, enabled) {
+      return this.store.setCloudAutoSync(accountId, docId, enabled);
+    }
+    setCloudConflict(accountId, docId, conflictInfo) {
+      return this.store.setCloudConflict(accountId, docId, conflictInfo);
+    }
+    applyCloudDownload(accountId, remoteDoc, options = {}) {
+      return this.transfer(async () => {
+        const result = await this.store.applyCloudDownload(accountId, remoteDoc, options);
+        if (result.status === 'created' || result.status === 'updated') {
+          this.documents = result.documents;
+          const active = this.documents.find(doc => doc.id === result.selectedId);
+          this.active = active ? { ...active } : null;
+          this.editVersion = this.savedVersion = 0; this.loadVersion++;
+          this.state = 'saved'; this.error = null;
+        }
+        return result;
+      });
     }
   }
   const api = { COLORS, normalizeTags, visibleDocuments, MAX_BACKUP_BYTES, validateBackup, parseBackup, LibraryStore, LibraryEditor, newId };

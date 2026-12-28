@@ -192,12 +192,35 @@
       $('import-review').hidden = false;
       transferMessage('Backup validated. Review the details before applying.');
     }
-    $('export-database').addEventListener('click', async () => {
+    const recover = $('recover-drafts');
+    function resetLibraryView() {
+      onSwitch();
+      closeReview();
+      $('import-conflicts').replaceChildren();
+      $('import-summary').textContent = '';
+      failedNavigation = failedAction = null;
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      downloadUrl = null;
+      $('download-backup').hidden = true;
+      $('download-backup').removeAttribute('href');
+      backupStatus.textContent = '';
+      view.value = 'library'; search.value = ''; topic.value = '';
+      recover.hidden = !editor.store.hasRecovery || !!editor.store.accountId;
+    }
+    editor.onAccountChange = resetLibraryView;
+    recover.hidden = !editor.store.hasRecovery;
+    recover.addEventListener('click', () => {
+      if (!root.confirm('Only the device owner should recover unassigned drafts. Save a private backup, then use Add to database in the correct account. No draft will be uploaded.')) return;
+      $('backup-tools').open = true;
+      exportLibrary(true);
+    });
+    $('export-database').addEventListener('click', () => exportLibrary(false));
+    async function exportLibrary(recovery) {
       if (editor.busy || transferBusy) return;
       transferBusy = true; render(editor); transferMessage('Preparing backup…');
       $('download-backup').hidden = true;
       try {
-        const backup = await editor.exportBackup();
+        const backup = recovery ? await editor.transfer(() => editor.store.recoveryBackup()) : await editor.exportBackup();
         const blob = new Blob([JSON.stringify(backup)], { type: 'application/json' });
         // A second, direct tap on the download link works without relying on
         // user activation surviving asynchronous storage reads on mobile.
@@ -213,7 +236,7 @@
         transferMessage('Backup ready. Tap Save backup file and keep the JSON file in Files or Downloads.');
       } catch (error) { transferMessage('Export failed: ' + error.message, true); }
       finally { transferBusy = false; render(editor); }
-    });
+    }
     function chooseBackup(mode) {
       if (editor.busy || transferBusy) return;
       closeReview(); importMode = mode; transferMessage('Choose a backup file to review.');

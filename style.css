@@ -103,3 +103,6 @@ body { padding-bottom: 285px; }
 .package-topic[aria-current=true] { outline: 2px solid var(--accent); }
 #package-status[data-state=error] { color: #ffd093; }
 #source-links a { color: var(--accent); overflow-wrap: anywhere; }
+.cloud-checkbox { display: flex; align-items: center; gap: 10px; margin: 12px 0; cursor: pointer; }
+.cloud-checkbox input[type=checkbox] { width: 20px; height: 20px; accent-color: var(--accent); margin: 0; flex-shrink: 0; }
+#cloud-sync-status[data-state=error] { color: #ffd093; }
