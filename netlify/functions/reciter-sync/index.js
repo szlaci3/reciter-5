@@ -3,11 +3,103 @@ import { neon } from "@neondatabase/serverless";
 import * as netlifyIdentity from "@netlify/identity";
 
 export const config = {
-  path: ["/api/reciter/session", "/api/reciter/documents"],
+  path: ["/api/reciter/session", "/api/reciter/documents", "/api/reciter/categories"],
 };
 
 const SESSION_PATH = "/api/reciter/session";
 const DOCUMENTS_PATH = "/api/reciter/documents";
+const CATEGORIES_PATH = "/api/reciter/categories";
+const MAX_CATEGORY_NAME_LENGTH = 100;
+const MAX_CATEGORIES_BATCH = 200;
+const MAX_ASSIGNMENTS_BATCH = 500;
+
+const LIST_CATEGORIES_SQL = `
+  SELECT category_id, name, parent_id, deleted, revision
+  FROM reciter_sync_categories
+  WHERE account_id = $1
+  ORDER BY parent_id NULLS FIRST, lower(name) ASC, category_id ASC
+`;
+
+const LIST_ASSIGNMENTS_SQL = `
+  SELECT document_id, category_id, revision
+  FROM reciter_sync_category_assignments
+  WHERE account_id = $1
+  ORDER BY document_id ASC
+`;
+
+const GET_CATEGORY_SQL = `
+  SELECT category_id, name, parent_id, deleted, revision
+  FROM reciter_sync_categories
+  WHERE account_id = $1 AND category_id = $2
+  LIMIT 1
+`;
+
+const FIND_DUPLICATE_CATEGORY_SQL = `
+  SELECT category_id
+  FROM reciter_sync_categories
+  WHERE account_id = $1
+    AND COALESCE(parent_id, '') = COALESCE($2, '')
+    AND lower(btrim(name)) = lower(btrim($3))
+    AND deleted = FALSE
+    AND category_id <> $4
+  LIMIT 1
+`;
+
+const INSERT_CATEGORY_SQL = `
+  INSERT INTO reciter_sync_categories (
+    account_id, category_id, name, parent_id, deleted, revision, mutation_id, updated_at
+  )
+  VALUES ($1, $2, $3, $4, FALSE, 1, $5, NOW())
+  RETURNING category_id, name, parent_id, deleted, revision
+`;
+
+const UPDATE_CATEGORY_SQL = `
+  UPDATE reciter_sync_categories
+  SET name = $3,
+      deleted = FALSE,
+      revision = revision + 1,
+      mutation_id = $4,
+      updated_at = NOW()
+  WHERE account_id = $1 AND category_id = $2
+  RETURNING category_id, name, parent_id, deleted, revision
+`;
+
+const COUNT_CATEGORY_CHILDREN_SQL = `
+  SELECT category_id
+  FROM reciter_sync_categories
+  WHERE account_id = $1 AND parent_id = $2 AND deleted = FALSE
+  LIMIT 1
+`;
+
+const COUNT_CATEGORY_ASSIGNMENTS_SQL = `
+  SELECT document_id
+  FROM reciter_sync_category_assignments
+  WHERE account_id = $1 AND category_id = $2
+  LIMIT 1
+`;
+
+const DELETE_CATEGORY_SQL = `
+  UPDATE reciter_sync_categories
+  SET deleted = TRUE,
+      revision = revision + 1,
+      mutation_id = $3,
+      updated_at = NOW()
+  WHERE account_id = $1 AND category_id = $2 AND deleted = FALSE
+  RETURNING category_id, name, parent_id, deleted, revision
+`;
+
+const UPSERT_ASSIGNMENT_SQL = `
+  INSERT INTO reciter_sync_category_assignments (
+    account_id, document_id, category_id, revision, mutation_id, updated_at
+  )
+  VALUES ($1, $2, $3, 1, $4, NOW())
+  ON CONFLICT (account_id, document_id) DO UPDATE
+  SET category_id = EXCLUDED.category_id,
+      revision = reciter_sync_category_assignments.revision + 1,
+      mutation_id = EXCLUDED.mutation_id,
+      updated_at = NOW()
+  RETURNING document_id, category_id, revision
+`;
 
 const MAX_SESSION_BYTES = 16 * 1024;
 const MAX_DOCUMENT_BYTES = 512 * 1024;
@@ -630,6 +722,199 @@ async function handleDocuments(request, url, identity, getDatabase) {
   throw new HttpError(409, "Document revision conflict.");
 }
 
+function formatCategoryRow(row) {
+  return {
+    id: row.category_id,
+    name: row.name,
+    parentId: row.parent_id ?? null,
+    deleted: Boolean(row.deleted),
+    revision: Number(row.revision),
+  };
+}
+
+function formatAssignmentRow(row) {
+  return {
+    documentId: row.document_id,
+    categoryId: row.category_id ?? null,
+    revision: Number(row.revision),
+  };
+}
+
+function validateCategoriesPayload(body) {
+  const rawCategories = body.categories === undefined ? [] : body.categories;
+  const rawAssignments = body.assignments === undefined ? [] : body.assignments;
+  if (!Array.isArray(rawCategories) || rawCategories.length > MAX_CATEGORIES_BATCH) {
+    throw new HttpError(400, "categories must be an array of at most 200 items.");
+  }
+  if (!Array.isArray(rawAssignments) || rawAssignments.length > MAX_ASSIGNMENTS_BATCH) {
+    throw new HttpError(400, "assignments must be an array of at most 500 items.");
+  }
+  const categories = rawCategories.map((item) => {
+    if (!item || typeof item !== "object") {
+      throw new HttpError(400, "Invalid category item.");
+    }
+    const id = validateDocumentId(item.id);
+    const deleted = Boolean(item.deleted);
+    const parentId = item.parentId === null || item.parentId === undefined || item.parentId === ""
+      ? null
+      : validateDocumentId(item.parentId);
+    if (parentId === id) {
+      throw new HttpError(400, "A category cannot be its own parent.");
+    }
+    const name = typeof item.name === "string" ? item.name.trim() : "";
+    if (!deleted && (name.length < 1 || name.length > MAX_CATEGORY_NAME_LENGTH)) {
+      throw new HttpError(400, "Category name must be 1 to 100 non-empty characters.");
+    }
+    const mutationId = typeof item.mutationId === "string" && item.mutationId.trim()
+      ? item.mutationId.trim().slice(0, MAX_MUTATION_ID_LENGTH)
+      : null;
+    return { id, name: name || "Deleted", parentId, deleted, mutationId };
+  });
+  const assignments = rawAssignments.map((item) => {
+    if (!item || typeof item !== "object") {
+      throw new HttpError(400, "Invalid assignment item.");
+    }
+    const documentId = validateDocumentId(item.documentId);
+    const categoryId = item.categoryId === null || item.categoryId === undefined || item.categoryId === ""
+      ? null
+      : validateDocumentId(item.categoryId);
+    const mutationId = typeof item.mutationId === "string" && item.mutationId.trim()
+      ? item.mutationId.trim().slice(0, MAX_MUTATION_ID_LENGTH)
+      : null;
+    return { documentId, categoryId, mutationId };
+  });
+  return { categories, assignments };
+}
+
+async function fetchCategoriesState(pool, accountId) {
+  const [categoriesResult, assignmentsResult] = await Promise.all([
+    pool.query(LIST_CATEGORIES_SQL, [accountId]),
+    pool.query(LIST_ASSIGNMENTS_SQL, [accountId]),
+  ]);
+  return {
+    categories: (categoriesResult?.rows ?? []).map(formatCategoryRow),
+    assignments: (assignmentsResult?.rows ?? []).map(formatAssignmentRow),
+  };
+}
+
+async function handleCategories(request, url, identity, getDatabase) {
+  if (request.method !== "GET" && request.method !== "PUT") {
+    throw new HttpError(405, "Method not allowed.", { allow: "GET, PUT" });
+  }
+  const user = await getAuthenticatedUser(identity, request);
+  if (!user) {
+    throw new HttpError(401, "Authentication required.");
+  }
+  const accountId = user.id;
+  const expectedAccountId = request.headers.get("x-reciter-account");
+  if (expectedAccountId !== null && expectedAccountId !== accountId) {
+    throw new HttpError(401, "Account changed. Sign in again.");
+  }
+
+  if (request.method === "GET") {
+    if ([...url.searchParams.keys()].length > 0) {
+      throw new HttpError(400, "Unsupported query parameter.");
+    }
+    const pool = await resolvePool(getDatabase);
+    try {
+      return jsonResponse(200, await fetchCategoriesState(pool, accountId));
+    } catch {
+      throw new HttpError(503, "Database service unavailable.");
+    }
+  }
+
+  requireWriteGuards(request);
+  const body = await readBoundedJsonObject(request, MAX_DOCUMENT_BYTES);
+  const { categories, assignments } = validateCategoriesPayload(body);
+  const pool = await resolvePool(getDatabase);
+
+  const upserts = categories
+    .filter((item) => !item.deleted)
+    .sort((a, b) => Number(Boolean(a.parentId)) - Number(Boolean(b.parentId)));
+  const deletes = categories.filter((item) => item.deleted);
+  const appliedCategories = [];
+  const appliedAssignments = [];
+
+  try {
+    for (const cat of upserts) {
+      const existingRes = await pool.query(GET_CATEGORY_SQL, [accountId, cat.id]);
+      const existing = existingRes?.rows?.[0] ?? null;
+      if (cat.parentId !== null) {
+        const parentRes = await pool.query(GET_CATEGORY_SQL, [accountId, cat.parentId]);
+        const parent = parentRes?.rows?.[0] ?? null;
+        if (!parent || parent.deleted || parent.parent_id !== null) {
+          throw new HttpError(400, "Parent category must be an active top-level category.");
+        }
+      }
+      if (existing && (existing.parent_id ?? null) !== cat.parentId) {
+        throw new HttpError(400, "Moving categories is not supported.");
+      }
+      const dupRes = await pool.query(FIND_DUPLICATE_CATEGORY_SQL, [
+        accountId,
+        cat.parentId,
+        cat.name,
+        cat.id,
+      ]);
+      if ((dupRes?.rows?.length ?? 0) > 0) {
+        throw new HttpError(409, "A category with this name already exists in the selected parent.");
+      }
+      const writeRes = existing
+        ? await pool.query(UPDATE_CATEGORY_SQL, [accountId, cat.id, cat.name, cat.mutationId])
+        : await pool.query(INSERT_CATEGORY_SQL, [accountId, cat.id, cat.name, cat.parentId, cat.mutationId]);
+      const row = writeRes?.rows?.[0];
+      appliedCategories.push({ id: cat.id, mutationId: cat.mutationId, revision: row ? Number(row.revision) : 1 });
+    }
+
+    for (const assignment of assignments) {
+      if (assignment.categoryId !== null) {
+        const catRes = await pool.query(GET_CATEGORY_SQL, [accountId, assignment.categoryId]);
+        const cat = catRes?.rows?.[0] ?? null;
+        if (!cat || cat.deleted) {
+          throw new HttpError(400, "Assigned category does not exist.");
+        }
+      }
+      const writeRes = await pool.query(UPSERT_ASSIGNMENT_SQL, [
+        accountId,
+        assignment.documentId,
+        assignment.categoryId,
+        assignment.mutationId,
+      ]);
+      const row = writeRes?.rows?.[0];
+      appliedAssignments.push({
+        documentId: assignment.documentId,
+        mutationId: assignment.mutationId,
+        revision: row ? Number(row.revision) : 1,
+      });
+    }
+
+    for (const cat of deletes) {
+      const existingRes = await pool.query(GET_CATEGORY_SQL, [accountId, cat.id]);
+      const existing = existingRes?.rows?.[0] ?? null;
+      if (!existing || existing.deleted) {
+        appliedCategories.push({ id: cat.id, mutationId: cat.mutationId, revision: existing ? Number(existing.revision) : 0 });
+        continue;
+      }
+      const childRes = await pool.query(COUNT_CATEGORY_CHILDREN_SQL, [accountId, cat.id]);
+      if ((childRes?.rows?.length ?? 0) > 0) {
+        throw new HttpError(409, "Cannot delete a category that has child categories.");
+      }
+      const assignRes = await pool.query(COUNT_CATEGORY_ASSIGNMENTS_SQL, [accountId, cat.id]);
+      if ((assignRes?.rows?.length ?? 0) > 0) {
+        throw new HttpError(409, "Cannot delete a category that has assigned documents.");
+      }
+      const delRes = await pool.query(DELETE_CATEGORY_SQL, [accountId, cat.id, cat.mutationId]);
+      const row = delRes?.rows?.[0];
+      appliedCategories.push({ id: cat.id, mutationId: cat.mutationId, revision: row ? Number(row.revision) : Number(existing.revision) + 1 });
+    }
+
+    const state = await fetchCategoriesState(pool, accountId);
+    return jsonResponse(200, { ...state, appliedCategories, appliedAssignments });
+  } catch (err) {
+    if (err instanceof HttpError) throw err;
+    throw new HttpError(503, "Database service unavailable.");
+  }
+}
+
 export function createHandler({ identity = defaultIdentity, getDatabase = getNeonDatabase } = {}) {
   const resolvedIdentity = resolveIdentity(identity);
 
@@ -648,6 +933,10 @@ export function createHandler({ identity = defaultIdentity, getDatabase = getNeo
 
       if (url.pathname === DOCUMENTS_PATH) {
         return await handleDocuments(request, url, resolvedIdentity, getDatabase);
+      }
+
+      if (url.pathname === CATEGORIES_PATH) {
+        return await handleCategories(request, url, resolvedIdentity, getDatabase);
       }
 
       return jsonResponse(404, { error: "Not found." });

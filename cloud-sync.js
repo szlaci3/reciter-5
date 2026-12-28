@@ -2,6 +2,7 @@
 (function (root) {
   const SESSION_URL = '/api/reciter/session';
   const DOCUMENTS_URL = '/api/reciter/documents';
+  const CATEGORIES_URL = '/api/reciter/categories';
   const REQUEST_TIMEOUT_MS = 15000;
   const AUTO_SYNC_DEBOUNCE_MS = 400;
   const DOCUMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
@@ -183,6 +184,7 @@
     const signoutBtn = document.getElementById('cloud-signout');
     const uploadBtn = document.getElementById('cloud-upload');
     const refreshBtn = document.getElementById('cloud-refresh');
+    const syncCategoriesBtn = document.getElementById('cloud-sync-categories');
     const docSelect = document.getElementById('cloud-document-select');
     const downloadBtn = document.getElementById('cloud-download');
 
@@ -191,6 +193,7 @@
     let sessionEpoch = 0;
     let busy = false;
     let autoSyncInFlight = false;
+    let categorySyncInFlight = false;
     let autoSyncQueued = false;
     let autoSyncTimer = null;
     let cloudDocs = [];
@@ -282,6 +285,7 @@
       signoutBtn.disabled = busy;
       uploadBtn.disabled = busy || !signedIn || !editor;
       refreshBtn.disabled = busy || !signedIn;
+      if (syncCategoriesBtn) syncCategoriesBtn.disabled = busy || categorySyncInFlight || !signedIn || !editor?.categoryManager;
       renderAutoSyncControls();
       renderCloudDocuments();
     }
@@ -967,6 +971,62 @@
       }
     }
 
+    async function syncCategories() {
+      if (!currentUser) {
+        setStatus('Log in first to sync categories.', true);
+        return;
+      }
+      if (!editor?.categoryManager) {
+        setStatus('Category manager is unavailable.', true);
+        return;
+      }
+      if (categorySyncInFlight) return;
+      const epoch = sessionEpoch;
+      const accountId = currentUser.id;
+      categorySyncInFlight = true;
+      renderAuth();
+      setStatus('Syncing categories…');
+      try {
+        const pending = editor.categoryManager.getPendingPayload();
+        const hasPending = pending.categories.length > 0 || pending.assignments.length > 0;
+        const res = hasPending
+          ? await requestJson(CATEGORIES_URL, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Reciter-Account': accountId,
+              },
+              body: JSON.stringify(pending),
+            })
+          : await requestJson(CATEGORIES_URL, {
+              method: 'GET',
+              headers: { 'X-Reciter-Account': accountId },
+            });
+        if (!isCurrent(epoch, accountId)) return;
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (!res.ok) {
+          setStatus(res.data?.error || 'Could not sync categories. Your local changes are saved and you can retry.', true);
+          return;
+        }
+        editor.categoryManager.applySyncResult(accountId, res.data || {}, hasPending ? pending : { categories: [], assignments: [] });
+        const count = Array.isArray(res.data?.categories)
+          ? res.data.categories.filter(cat => !cat.deleted).length
+          : 0;
+        setStatus('Categories synced (' + count + ' ' + (count === 1 ? 'category' : 'categories') + ').');
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus((error.message || 'Could not sync categories.') + ' Your local changes are saved and you can retry.', true);
+      } finally {
+        if (epoch === sessionEpoch) {
+          categorySyncInFlight = false;
+          renderAuth();
+        }
+      }
+    }
+
     async function downloadSelected() {
       if (!currentUser) {
         setStatus('Log in first to download a cloud document.', true);
@@ -1190,6 +1250,7 @@
     loginBtn.addEventListener('click', login);
     signoutBtn.addEventListener('click', signout);
     refreshBtn.addEventListener('click', () => refreshDocuments());
+    syncCategoriesBtn?.addEventListener('click', syncCategories);
     uploadBtn.addEventListener('click', uploadSelected);
     downloadBtn.addEventListener('click', downloadSelected);
     docSelect.addEventListener('change', () => {
@@ -1212,7 +1273,7 @@
       }).catch(() => {});
     }
 
-    return { checkSession, refreshDocuments, onPlaybackChange, reconcileSelectedDocument };
+    return { checkSession, refreshDocuments, syncCategories, onPlaybackChange, reconcileSelectedDocument };
   }
 
   const api = { mount };
