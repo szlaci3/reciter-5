@@ -185,6 +185,13 @@
     const uploadBtn = document.getElementById('cloud-upload');
     const refreshBtn = document.getElementById('cloud-refresh');
     const syncCategoriesBtn = document.getElementById('cloud-sync-categories');
+    const suggestBtn = document.getElementById('suggest-category');
+    const suggestionStatus = document.getElementById('category-suggestion-status');
+    const suggestionReview = document.getElementById('category-suggestion-review');
+    const suggestionChoice = document.getElementById('category-suggestion-choice');
+    const suggestionNew = document.getElementById('category-suggestion-new');
+    const suggestionName = document.getElementById('category-suggestion-name');
+    const suggestionParent = document.getElementById('category-suggestion-parent');
     const docSelect = document.getElementById('cloud-document-select');
     const downloadBtn = document.getElementById('cloud-download');
 
@@ -194,6 +201,8 @@
     let busy = false;
     let autoSyncInFlight = false;
     let categorySyncInFlight = false;
+    let suggestionInFlight = false;
+    let suggestionContext = null;
     let autoSyncQueued = false;
     let autoSyncTimer = null;
     let cloudDocs = [];
@@ -217,6 +226,111 @@
     function isOrdinaryActive() {
       const active = editor?.active;
       return Boolean(active && !active.trashedAt && !active.learning);
+    }
+
+    function suggestionIsCurrent(context) {
+      const active = editor?.active;
+      return isCurrent(context.epoch, context.accountId) && isOrdinaryActive()
+        && editor.store.accountId === context.accountId
+        && editor.categoryManager?.getAccountId() === context.accountId
+        && active.id === context.docId && active.title === context.title && active.text === context.text
+        && editor.categoryManager.getVersion() === context.categoryVersion;
+    }
+
+    function renderSuggestion() {
+      if (!suggestBtn) return;
+      const canSuggest = currentUser && isOrdinaryActive() && editor.active.text.trim()
+        && editor.categoryManager?.getAccountId() === currentUser.id;
+      suggestBtn.disabled = !canSuggest || suggestionInFlight || busy || editor?.busy;
+      if (suggestionContext && !suggestionIsCurrent(suggestionContext)) {
+        suggestionContext = null;
+        suggestionStatus.textContent = currentUser ? 'Document or categories changed. Request a new suggestion.' : '';
+      }
+      suggestionReview.hidden = !suggestionContext;
+      suggestionReview.disabled = busy || Boolean(editor?.busy);
+    }
+
+    async function requestCategorySuggestion() {
+      if (suggestBtn.disabled) return;
+      const manager = editor.categoryManager;
+      const { id, title, text } = editor.active;
+      const categories = manager.getChoices();
+      const context = {
+        epoch: sessionEpoch, accountId: currentUser.id, docId: id,
+        title, text, categoryVersion: manager.getVersion(),
+      };
+      suggestionInFlight = true;
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Requesting a category suggestion…';
+      renderSuggestion();
+      try {
+        const result = await requestJson('/api/reciter/category-suggestion', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Reciter-Account': context.accountId },
+          body: JSON.stringify({
+            title, text: text.slice(0, 6000),
+            categories: categories.map(({ id, name, parentId }) => ({ id, name, parentId })),
+          }),
+        });
+        if (!suggestionIsCurrent(context)) {
+          if (isCurrent(context.epoch, context.accountId)) {
+            suggestionStatus.textContent = 'Document or categories changed. Request a new suggestion.';
+          }
+          return;
+        }
+        const suggestion = result.data?.suggestion;
+        if (!result.ok || !suggestion) {
+          suggestionStatus.textContent = result.data?.error || 'No suggestion available. You can still organize manually.';
+          return;
+        }
+
+        suggestionChoice.replaceChildren(...categories.map(category => new Option(category.label, category.id)),
+          new Option('Create new category', ''));
+        suggestionParent.replaceChildren(new Option('No parent', ''),
+          ...categories.filter(category => !category.parentId).map(category => new Option(category.name, category.id)));
+        suggestionChoice.value = suggestion.kind === 'existing' ? suggestion.categoryId : '';
+        suggestionName.value = suggestion.name || '';
+        suggestionParent.value = suggestion.parentId || '';
+        suggestionNew.hidden = Boolean(suggestionChoice.value);
+        suggestionContext = context;
+        suggestionStatus.textContent = 'Review, edit or ignore the suggestion.';
+        renderSuggestion();
+        suggestionChoice.focus();
+      } catch {
+        if (isCurrent(context.epoch, context.accountId)) {
+          suggestionStatus.textContent = 'Could not get a suggestion. You can still organize manually.';
+        }
+      } finally {
+        suggestionInFlight = false;
+        renderSuggestion();
+      }
+    }
+
+    function applyCategorySuggestion() {
+      if (!suggestionContext || busy || editor.busy) return;
+      if (!suggestionIsCurrent(suggestionContext)) {
+        renderSuggestion();
+        return;
+      }
+      const manager = editor.categoryManager;
+      const docId = suggestionContext.docId;
+      let categoryId = suggestionChoice.value;
+      if (!categoryId) {
+        const created = manager.addCategory(suggestionName.value, suggestionParent.value);
+        if (!created.ok) {
+          suggestionStatus.textContent = created.error;
+          return;
+        }
+        categoryId = created.id;
+      }
+      const assigned = manager.assignDocument(docId, categoryId);
+      if (!assigned.ok) {
+        suggestionStatus.textContent = assigned.error;
+        return;
+      }
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Category assigned locally. Use Sync categories to share it across devices.';
+      renderSuggestion();
     }
 
     function clearAutoSyncTimer() {
@@ -288,6 +402,7 @@
       if (syncCategoriesBtn) syncCategoriesBtn.disabled = busy || categorySyncInFlight || !signedIn || !editor?.categoryManager;
       renderAutoSyncControls();
       renderCloudDocuments();
+      renderSuggestion();
     }
 
     function clearAccount() {
@@ -299,6 +414,7 @@
       metaLoadEpoch++;
       autoSyncQueued = autoSyncInFlight = false;
       currentUser = null;
+      if (suggestionStatus) suggestionStatus.textContent = '';
       cloudDocs = [];
       emailInput.value = passwordInput.value = '';
       renderAuth();
@@ -1221,6 +1337,7 @@
       const prevOnStateChange = editor.onStateChange;
       editor.onStateChange = inst => {
         prevOnStateChange?.(inst);
+        renderSuggestion();
         const nextDocId = inst?.active?.id || null;
         if (nextDocId !== lastObservedDocId) {
           lastObservedDocId = nextDocId;
@@ -1251,6 +1368,15 @@
     signoutBtn.addEventListener('click', signout);
     refreshBtn.addEventListener('click', () => refreshDocuments());
     syncCategoriesBtn?.addEventListener('click', syncCategories);
+    suggestBtn?.addEventListener('click', requestCategorySuggestion);
+    suggestionChoice?.addEventListener('change', () => { suggestionNew.hidden = Boolean(suggestionChoice.value); });
+    document.getElementById('apply-category-suggestion')?.addEventListener('click', applyCategorySuggestion);
+    document.getElementById('ignore-category-suggestion')?.addEventListener('click', () => {
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Suggestion ignored.';
+      renderSuggestion();
+      suggestBtn.focus();
+    });
     uploadBtn.addEventListener('click', uploadSelected);
     downloadBtn.addEventListener('click', downloadSelected);
     docSelect.addEventListener('change', () => {

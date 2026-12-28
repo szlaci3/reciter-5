@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import { neon } from "@neondatabase/serverless";
 import * as netlifyIdentity from "@netlify/identity";
+import { suggestCategory, validateSuggestionInput } from "../../lib/category-suggestion.mjs";
 
 export const config = {
-  path: ["/api/reciter/session", "/api/reciter/documents", "/api/reciter/categories"],
+  path: ["/api/reciter/session", "/api/reciter/documents", "/api/reciter/categories", "/api/reciter/category-suggestion"],
 };
 
 const SESSION_PATH = "/api/reciter/session";
@@ -915,7 +916,35 @@ async function handleCategories(request, url, identity, getDatabase) {
   }
 }
 
-export function createHandler({ identity = defaultIdentity, getDatabase = getNeonDatabase } = {}) {
+async function handleCategorySuggestion(request, identity, suggestionKey, requestGemini) {
+  if (request.method !== "POST") {
+    throw new HttpError(405, "Method not allowed.", { allow: "POST" });
+  }
+  requireWriteGuards(request);
+  const user = await getAuthenticatedUser(identity, request);
+  if (!user || request.headers.get("x-reciter-account") !== user.id) {
+    throw new HttpError(401, "Sign in to request a category suggestion.");
+  }
+  const input = validateSuggestionInput(await readBoundedJsonObject(request, 128 * 1024));
+  if (!input) throw new HttpError(400, "Invalid document or category tree.");
+  const key = suggestionKey();
+  if (!key) throw new HttpError(503, "Category suggestions are unavailable. You can still organize manually.");
+  const result = await suggestCategory(input, { key, request: requestGemini, signal: request.signal });
+  if (!result.suggestion) {
+    const message = result.status === 429
+      ? "Category suggestion quota is exhausted. You can still organize manually."
+      : "No category suggestion is available. You can still organize manually.";
+    throw new HttpError(result.status, message);
+  }
+  return jsonResponse(200, { suggestion: result.suggestion });
+}
+
+export function createHandler({
+  identity = defaultIdentity,
+  getDatabase = getNeonDatabase,
+  suggestionKey = () => process.env.RECITER_CATEGORY_GEMINI_API_KEY?.trim(),
+  requestGemini = fetch,
+} = {}) {
   const resolvedIdentity = resolveIdentity(identity);
 
   return async function reciterSyncHandler(request) {
@@ -937,6 +966,10 @@ export function createHandler({ identity = defaultIdentity, getDatabase = getNeo
 
       if (url.pathname === CATEGORIES_PATH) {
         return await handleCategories(request, url, resolvedIdentity, getDatabase);
+      }
+
+      if (url.pathname === "/api/reciter/category-suggestion") {
+        return await handleCategorySuggestion(request, resolvedIdentity, suggestionKey, requestGemini);
       }
 
       return jsonResponse(404, { error: "Not found." });
