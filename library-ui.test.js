@@ -627,3 +627,52 @@ test('Gemini selection plays adapter audio with same-origin requests and no nati
   p.$('edge-audio').onended();
   assert.match(p.$('status').textContent, /Finished/);
 });
+
+test('Suggest category lets the reader ignore, edit and approve before assignment', async t => {
+  const { createHandler } = await import('./netlify/functions/reciter-sync/index.js');
+  const user = { id: 'test-reader' };
+  const models = [];
+  const handler = createHandler({
+    identity: { getUser: async () => user },
+    suggestionKey: () => 'synthetic-key',
+    getDatabase: () => assert.fail('Unexpected database call'),
+    requestGemini: async (url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.model === 'gemini-decision-2') {
+        models.push('route');
+        return Response.json({ answers: { route: { choice: 'c0', confidence: 0.99 } } });
+      }
+      models.push('name');
+      const text = JSON.stringify({ kind: 'new', name: 'Birds', parentId: '' });
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text }] } }] });
+    },
+  });
+  const { $, edit } = await page(t, { legacy: 'Migrating geese', beforeApp(w) {
+    w.eval(source('cloud-sync.js'));
+    w.fetch = async (path, options) => {
+      if (path === '/api/reciter/session') return Response.json({ user });
+      if (path !== '/api/reciter/category-suggestion') return Response.json({}, { status: 404 });
+      return handler(new Request(w.location.origin + path, {
+        method: options.method, body: options.body, headers: { ...options.headers, origin: w.location.origin },
+      }));
+    };
+  } });
+  $('cloud-sync-panel').open = true;
+  await until(() => !$('suggest-category').disabled);
+  async function suggest() {
+    $('suggest-category').click();
+    await until(() => !$('category-suggestion-review').hidden);
+  }
+  await suggest();
+  assert.equal($('category-suggestion-name').value, 'Birds');
+  $('ignore-category-suggestion').click();
+  assert.equal($('document-category').options.length, 1);
+  await suggest();
+  edit('category-suggestion-name', 'Wildlife');
+  $('apply-category-suggestion').click();
+  assert.equal($('document-category').selectedOptions[0].textContent, 'Wildlife');
+  const id = $('document-category').value;
+  await suggest();
+  assert.equal($('category-suggestion-choice').value, id);
+  assert.deepEqual(models, ['name', 'name', 'route']);
+});

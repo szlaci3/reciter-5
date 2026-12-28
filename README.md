@@ -96,10 +96,10 @@ Reciter includes an explicit **Cloud sync** panel (`cloud-sync.js`) backed by th
 ### Test categories and suggestions in a deploy preview
 
 1. Apply `netlify/database/migrations/20261228010000_categories.sql` to the preview Neon database as its owner. Run `GRANT SELECT, INSERT, UPDATE ON TABLE public.reciter_sync_categories, public.reciter_sync_category_assignments TO reciter_sync_runtime;` on that same database. Keep the preview branch's existing restricted `RECITER_DATABASE_URL` scoped to its own test database.
-2. Set `RECITER_CATEGORY_GEMINI_API_KEY` in Netlify only for the preview branch. Use a Gemini Free Tier project with billing disabled and access to both Flash-Lite models. Mark the value as secret and choose Functions scope where available. Keep the key in Netlify's environment settings. Suggestions stay unavailable without this separate key, while manual categories remain usable.
+2. Set `RECITER_CATEGORY_GEMINI_API_KEY` in Netlify only for the preview branch. Use a Gemini Free Tier project with billing disabled and access to Gemini Decision 2 and both Flash-Lite models. Mark the value as secret and choose Functions scope where available. Keep the key in Netlify's environment settings. Suggestions stay unavailable without this separate key, while manual categories remain usable.
 3. In Cloud sync, sign into a test account and select a synthetic ordinary document. **Suggest category** sends its title, up to 6,000 characters of text, and the current category tree to Gemini. Review, edit or ignore the suggested assignment. Applying it saves the category and assignment locally. **Sync categories** sends category changes across devices on request.
 
-The function uses Gemini 3.5 Flash-Lite first and Gemini 3.1 Flash-Lite once after a transient error or an unusable response. An exhausted quota returns a message so you can continue manually.
+With an existing category tree, Gemini Decision 2 chooses an existing category or indicates that a new one is needed. Gemini 3.5 Flash-Lite names new categories, handles empty trees and takes over if routing fails transiently or returns an unusable answer. Gemini 3.1 Flash-Lite backs up 3.5 once on transient or unusable replies. An exhausted quota returns a message so you can continue manually.
 
 ### Configure a sync deploy preview
 

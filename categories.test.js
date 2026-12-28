@@ -269,10 +269,11 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
   };
 
   async function bootPage({ online = true } = {}) {
-    const dom = new JSDOM(html, { url: ORIGIN + '/' });
+    const dom = new JSDOM(html, { url: ORIGIN + '/', runScripts: 'outside-only' });
     const { window } = dom;
     Object.defineProperty(window, 'localStorage', { value: fakeLocalStorage });
     Object.defineProperty(window, 'indexedDB', { value: {} });
+    window.AbortController = AbortController; // Node Request needs a signal from its own realm.
     window.Dexie = function DexieStub() {};
     window.ReciterLearning = {};
     window.ReciterLibrary = {
@@ -319,7 +320,7 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
       return handler(new Request(fullUrl, { ...init, headers: { origin: ORIGIN, ...(init.headers || {}) } }));
     };
 
-    const context = vm.createContext(window);
+    const context = dom.getInternalVMContext();
     vm.runInContext(libraryUiSrc, context);
     vm.runInContext(cloudSyncSrc, context);
     const editor = await window.mountLibrary({
@@ -380,6 +381,10 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
   d2.getElementById('library-search').dispatchEvent(new second.window.Event('input'));
 
   // Sync categories button sends pending changes and persists to server
+  d2.getElementById('cloud-sync-panel').open = true;
+  for (let i = 0; i < 100 && d2.getElementById('cloud-sync-categories').disabled; i++) {
+    await new Promise(resolve => setTimeout(resolve, 10));
+  }
   await second.sync.syncCategories();
   assert.equal(db.categories.size, 2);
   assert.equal(db.assignments.size, 1);
