@@ -246,7 +246,7 @@ test('categories API enforces auth, origin, hierarchy, uniqueness, rename, leaf 
   assert.equal(acctBData.assignments.length, 0);
 });
 
-test('categories UI creates, renames, guards deletion, filters, persists offline, and syncs across accounts', async () => {
+test('categories UI creates, renames, guards deletion, filters, persists offline, syncs and reviews suggestions', { timeout: 10000 }, async () => {
   const html = fs.readFileSync(new URL('./index.html', import.meta.url), 'utf8');
   const libraryUiSrc = fs.readFileSync(new URL('./library-ui.js', import.meta.url), 'utf8');
   const cloudSyncSrc = fs.readFileSync(new URL('./cloud-sync.js', import.meta.url), 'utf8');
@@ -259,6 +259,12 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
       verifyRequestOrigin: async () => true,
     },
     getDatabase: async () => db,
+    suggestionKey: () => 'synthetic-key',
+    requestGemini: async (_url, { body }) => {
+      const { criteria } = JSON.parse(body).questions.route;
+      const choice = Object.keys(criteria).find(key => criteria[key].includes('Optics'));
+      return Response.json({ answers: { route: { choice } } });
+    },
   });
 
   const storage = new Map();
@@ -269,8 +275,9 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
   };
 
   async function bootPage({ online = true } = {}) {
-    const dom = new JSDOM(html, { url: ORIGIN + '/' });
+    const dom = new JSDOM(html, { url: ORIGIN + '/', runScripts: 'outside-only' });
     const { window } = dom;
+    window.AbortController = AbortController;
     Object.defineProperty(window, 'localStorage', { value: fakeLocalStorage });
     Object.defineProperty(window, 'indexedDB', { value: {} });
     window.Dexie = function DexieStub() {};
@@ -319,7 +326,7 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
       return handler(new Request(fullUrl, { ...init, headers: { origin: ORIGIN, ...(init.headers || {}) } }));
     };
 
-    const context = vm.createContext(window);
+    const context = dom.getInternalVMContext();
     vm.runInContext(libraryUiSrc, context);
     vm.runInContext(cloudSyncSrc, context);
     const editor = await window.mountLibrary({
@@ -384,6 +391,30 @@ test('categories UI creates, renames, guards deletion, filters, persists offline
   assert.equal(db.categories.size, 2);
   assert.equal(db.assignments.size, 1);
   assert.equal(d2.getElementById('cloud-sync-categories').disabled, false);
+
+  // Requesting and ignoring a suggestion must leave the assignment untouched.
+  const select = d2.getElementById('document-category');
+  select.value = scienceId;
+  select.dispatchEvent(new second.window.Event('change'));
+  for (const action of ['ignore', 'apply']) {
+    const review = d2.getElementById('category-suggestion-review');
+    const opened = new Promise(resolve => {
+      const observer = new second.window.MutationObserver(() => {
+        if (!review.hidden) {
+          observer.disconnect();
+          resolve();
+        }
+      });
+      observer.observe(review, { attributes: true });
+    });
+    d2.getElementById('suggest-category').click();
+    await opened;
+    assert.equal(d2.getElementById('category-suggestion-choice').value, opticsOption.value);
+    assert.equal(select.value, scienceId);
+    d2.getElementById(action + '-category-suggestion').click();
+    assert.equal(select.value, action === 'apply' ? opticsOption.value : scienceId);
+    assert.ok(review.hidden);
+  }
 
   // Switching account hides acct_1 categories
   await second.editor.changeAccount('acct_2');
