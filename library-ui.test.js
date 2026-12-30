@@ -27,6 +27,9 @@ async function page(t, { legacy = 'Legacy title.\n\nLegacy second passage.', bef
   const instances = [];
   const Store = w.ReciterLibrary.LibraryStore;
   w.ReciterLibrary.LibraryStore = class extends Store { constructor(...args) { super(...args); instances.push(this); } };
+  const mount = w.mountLibrary;
+  let editor;
+  w.mountLibrary = async options => (editor = await mount(options));
   beforeApp?.(w);
   w.eval(source('app.js'));
   t.after(() => { instances.forEach(s => s.db.close()); w.close(); });
@@ -36,7 +39,7 @@ async function page(t, { legacy = 'Legacy title.\n\nLegacy second passage.', bef
   if (!/Library could not start/.test($('save-status').textContent)) await until(() => $('learning-section').dataset.ready === 'true');
   const edit = (id, text) => { $(id).value = text; $(id).dispatchEvent(new w.Event('input', { bubbles: true })); };
   const saved = () => until(() => $('save-status').textContent === 'Saved on this device');
-  return { w, $, edit, saved, spoken, store: instances[0], database: indexedDB, canceled: () => canceled };
+  return { w, $, edit, saved, editor, spoken, store: instances[0], database: indexedDB, canceled: () => canceled };
 }
 
 test('Automatic Play speaks while connecting; Connect preserves playback and Phone only cancels the wake', async t => {
@@ -697,19 +700,16 @@ async function linkedPair(p) {
   edit('material', 'Synthetic target.');
   await saved();
   await selectArticle(p, a);
-  const candidates = () => Array.from($('link-target').options, option => option.value);
-  assert.ok(!candidates().includes(a));
-  $('link-target').value = b;
-  $('link-target').dispatchEvent(new w.Event('change'));
-  $('add-link').click();
-  await saved();
-  assert.ok(!candidates().includes(b));
+  // Simulate metadata saved by the previous version without any link controls.
+  assert.equal(p.editor.changeLink(a), false);
+  await p.editor.changeLink(b);
+  assert.equal(p.editor.changeLink(b), false);
   assert.deepEqual((await p.store.db.documents.get(a)).links, [b]);
   assert.equal((await p.store.db.documents.get(b)).links, undefined);
   return { a, b };
 }
 
-test('directed links follow renamed documents across reload and unlink without deleting', async t => {
+test('saved link metadata survives reload and edits without exposing the old controls', async t => {
   const p = await page(t);
   const { a, b } = await linkedPair(p);
   await selectArticle(p, b);
@@ -718,15 +718,13 @@ test('directed links follow renamed documents across reload and unlink without d
   await selectArticle(p, a);
   p.store.db.close();
   const q = await page(t, { database: p.database });
-  const links = q.$('linked-documents');
-  assert.equal(links.querySelector('button').textContent, 'Open Revised B');
-  links.querySelector('button').click();
-  await until(() => q.$('document-title').value === 'Revised B' && !q.$('material').disabled);
-  assert.equal(q.$('material').value, 'Synthetic target.');
-  await selectArticle(q, a);
-  links.querySelector('button:last-child').click();
+  assert.equal(q.w.document.querySelector('#article-links, #link-target, #add-link, #linked-documents'), null);
+  assert.doesNotMatch(q.w.document.body.textContent, /Linked documents|Add link|Remove link|Open Revised B/);
+  q.edit('material', 'Revised source.');
   await q.saved();
-  assert.equal(links.children.length, 0);
+  assert.deepEqual((await q.store.db.documents.get(a)).links, [b]);
+  await selectArticle(q, b);
+  assert.equal(q.$('material').value, 'Synthetic target.');
   assert.equal((await q.store.db.documents.get(b)).title, 'Revised B');
 });
 
@@ -791,9 +789,8 @@ test('article links sync before targets, survive account changes and stay remove
   const second = await profile();
   const { $, cloud } = second;
   await selectArticle(second, a);
-  const list = $('linked-documents');
-  assert.match(list.textContent, /Unavailable/);
-  assert.ok(list.querySelector('button').disabled);
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
+  assert.equal($('linked-documents'), null);
   await selectArticle(first, b);
   await upload(first);
   await cloud.refreshDocuments();
@@ -801,9 +798,7 @@ test('article links sync before targets, survive account changes and stay remove
   $('cloud-download').click();
   await until(() => !$('cloud-download').disabled && $('document-title').value === 'Article B');
   await selectArticle(second, a);
-  list.querySelector('button').click();
-  await until(() => $('document-title').value === 'Article B' && !$('material').disabled);
-  await selectArticle(second, a);
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
   $('suggest-category').click();
   await until(() => !$('category-suggestion-review').hidden);
   assert.equal($('document-category').value, '');
@@ -812,16 +807,15 @@ test('article links sync before targets, survive account changes and stay remove
   assert.ok(category);
   account = 'two';
   await cloud.checkSession();
-  assert.equal(list.children.length, 0);
+  assert.equal($('linked-documents'), null);
   assert.doesNotMatch(second.w.document.body.textContent, /Article [AB]|Approved subject/);
   assert.ok(!(await second.store.list()).some(doc => [a, b].includes(doc.id)));
   account = 'one';
   await cloud.checkSession();
   await selectArticle(second, a);
   assert.equal($('document-category').value, category);
-  assert.match(list.textContent, /Open Article B/);
-  list.querySelector('button:last-child').click();
-  await second.saved();
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
+  await second.editor.changeLink(b, true);
   loseResponse = true;
   await upload(second, /Network request failed/);
   assert.equal(loseResponse, false);
