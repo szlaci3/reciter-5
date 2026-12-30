@@ -41,6 +41,10 @@
   }
   const MAX_BACKUP_BYTES = 25 * 1024 * 1024;
   const MAX_BACKUP_DOCUMENTS = 10000;
+  function validLinks(id, links) {
+    return Array.isArray(links) && new Set(links).size === links.length
+      && links.every(target => typeof target === 'string' && target.trim() && target !== id);
+  }
   function validateBackup(value) {
     const invalid = message => { throw new Error('Invalid backup: ' + message); };
     const record = item => item && typeof item === 'object' && !Array.isArray(item);
@@ -68,9 +72,11 @@
       }
       if (!Array.isArray(doc.tags) || doc.tags.some(tag => typeof tag !== 'string' || !tag.trim())
         || normalizeTags(doc.tags).length !== doc.tags.length) invalid(label + ' has invalid or repeated topic tags.');
+      if (doc.links !== undefined && !validLinks(doc.id, doc.links)) invalid(label + ' has invalid links.');
       // Copy only known document fields. Imported objects never become configuration.
       return { id: doc.id, title: doc.title, text: doc.text, color: doc.color,
         createdAt: doc.createdAt, updatedAt: doc.updatedAt, revision: doc.revision,
+        ...(doc.links ? { links: [...doc.links] } : {}),
         tags: [...doc.tags], trashedAt: doc.trashedAt,
         ...(doc.learning ? { learning: learning.managed(doc.learning) } : {}) };
     });
@@ -92,6 +98,7 @@
   }
   function sameDocument(a, b) {
     return ['title', 'text', 'color', 'createdAt', 'updatedAt', 'trashedAt'].every(key => a[key] === b[key])
+      && JSON.stringify(a.links || []) === JSON.stringify(b.links || [])
       && JSON.stringify(a.tags) === JSON.stringify(b.tags) && JSON.stringify(a.learning) === JSON.stringify(b.learning);
   }
   function libraryToken(documents, generation) {
@@ -206,7 +213,7 @@
               if (claim !== owner) {
                 const p = claim.pending;
                 if (!hasReplayablePending(p, doc.id, p?.baseRevision)) continue;
-                copy = { ...doc, title: p.snapshot.title, text: p.snapshot.text, tags: p.snapshot.tags, revision: p.localRevision };
+                copy = { ...doc, title: p.snapshot.title, text: p.snapshot.text, tags: p.snapshot.tags, links: p.snapshot.links || [], revision: p.localRevision };
               }
               const key = shelf(claim.account);
               if (!migrated.has(key)) migrated.set(key, (await meta.get(key))?.value || []);
@@ -281,7 +288,17 @@
         await this.assertGeneration();
         const current = await this.db.documents.get(draft.id);
         if (!current || current.trashedAt || current.revision !== draft.revision) throw conflict();
-        const doc = { ...current, title: draft.title, text: draft.text, tags: normalizeTags(draft.tags ?? current.tags),
+        if (draft.links !== undefined) {
+          if (!validLinks(current.id, draft.links)) throw conflict();
+          const previous = new Set(current.links);
+          for (const id of draft.links) {
+            if (previous.has(id)) continue;
+            const target = await this.db.documents.get(id);
+            if (current.learning || !target || target.trashedAt || target.learning) throw conflict();
+          }
+        }
+        const doc = { ...current, ...(draft.links ? { links: [...draft.links] } : {}),
+          title: draft.title, text: draft.text, tags: normalizeTags(draft.tags ?? current.tags),
           updatedAt: Date.now(), revision: current.revision + 1 };
         await this.db.documents.put(doc);
         return doc;
@@ -492,6 +509,7 @@
                     title: snapshot.title,
                     text: snapshot.text,
                     tags: [...snapshot.tags],
+                    links: snapshot.links?.slice(),
                   },
                 },
               },
@@ -509,6 +527,7 @@
               title: pending.snapshot.title,
               text: pending.snapshot.text,
               tags: [...pending.snapshot.tags],
+              links: pending.snapshot.links?.slice(),
               revision: pending.localRevision,
             },
           };
@@ -531,6 +550,7 @@
                 title: snapshot.title,
                 text: snapshot.text,
                 tags: [...snapshot.tags],
+                links: snapshot.links?.slice(),
               },
             },
           },
@@ -578,6 +598,8 @@
           };
         }
         const tags = normalizeTags(remoteDoc.tags || []);
+        const links = remoteDoc.links ?? [];
+        if (!validLinks(remoteDoc.id, links)) throw new Error('Invalid document links.');
         if (!existing) {
           const now = Date.now();
           const list = await this.list();
@@ -589,7 +611,7 @@
             createdAt: now,
             updatedAt: now,
             revision: 1,
-            tags,
+            tags, links,
             trashedAt: null,
           };
           await this.db.documents.add(doc);
@@ -622,7 +644,7 @@
           ...existing,
           title: remoteDoc.title,
           text: remoteDoc.text,
-          tags,
+          tags, links,
           updatedAt: Date.now(),
           revision: existing.revision + 1,
         };
@@ -672,6 +694,18 @@
         this.state = 'saved'; this.error = null;
         this.onAccountChange?.();
       });
+    }
+    changeLink(targetId, remove = false) {
+      const source = this.active;
+      if (this.busy || !source || source.learning || source.trashedAt || source.id === targetId) return false;
+      const links = source.links || [];
+      if (remove) {
+        if (!links.includes(targetId)) return false;
+        return this.edit({ links: links.filter(id => id !== targetId) });
+      }
+      if (links.includes(targetId) || !this.documents.some(doc =>
+        doc.id === targetId && !doc.trashedAt && !doc.learning)) return false;
+      return this.edit({ links: [...links, targetId] });
     }
     edit(fields) {
       if (this.busy || !this.active?.id || this.active.trashedAt) return;
@@ -765,6 +799,7 @@
           title: active.title,
           text: active.text,
           tags: normalizeTags(active.tags || []),
+          links: [...(active.links || [])],
           revision: active.revision,
         };
         validateSnapshot(snapshot);

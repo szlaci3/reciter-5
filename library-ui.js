@@ -379,6 +379,49 @@
       if (renameCategoryBtn) renameCategoryBtn.disabled = !ready || busy || !hasSelectedEdit;
       if (deleteCategoryBtn) deleteCategoryBtn.disabled = !ready || busy || !hasSelectedEdit;
     }
+    const linkTarget = $('link-target'), addLink = $('add-link');
+    let linkSource;
+    function renderLinks(editor, busy) {
+      const source = editor.active;
+      const visible = ready && source && !source.trashedAt && !source.learning;
+      $('article-links').hidden = !visible;
+      const previous = linkSource === source?.id ? linkTarget.value : '';
+      linkSource = source?.id;
+      const list = $('linked-documents');
+      list.replaceChildren();
+      linkTarget.replaceChildren();
+      if (!visible) return;
+
+      const links = new Set(source.links);
+      const available = new Map(editor.documents
+        .filter(doc => doc.id !== source.id && !doc.trashedAt && !doc.learning)
+        .map(doc => [doc.id, doc.title.trim() || 'Untitled document']));
+      const choices = [...available].filter(([id]) => !links.has(id));
+      linkTarget.add(new Option(choices.length ? 'Choose a saved document' : 'No other documents available', ''));
+      for (const [id, name] of choices) linkTarget.add(new Option(name, id));
+      linkTarget.value = available.has(previous) && !links.has(previous) ? previous : '';
+      linkTarget.disabled = busy || !choices.length;
+      addLink.disabled = busy || !linkTarget.value;
+
+      for (const id of links) {
+        const name = available.get(id);
+        const row = document.createElement('div');
+        row.className = 'controls';
+        const open = document.createElement('button');
+        open.type = 'button';
+        open.textContent = name ? 'Open ' + name : 'Unavailable here · download or restore this document';
+        open.disabled = busy || !name;
+        open.addEventListener('click', () => switchDocument(id));
+        const remove = document.createElement('button');
+        remove.type = 'button';
+        remove.textContent = 'Remove link';
+        remove.disabled = busy;
+        remove.setAttribute('aria-label', 'Remove link to ' + (name || 'unavailable document'));
+        remove.addEventListener('click', () => editor.changeLink(id, true));
+        row.append(open, remove);
+        list.append(row);
+      }
+    }
     function render(editor) {
       if (!ready) startupStep = 'displaying the library';
       const busy = editor.busy || transferBusy;
@@ -417,9 +460,10 @@
       // Keep existing buttons/focus while typing; update cards after saves.
       renderCategoryControls(editor);
       const categoryFilter = libraryCategory ? libraryCategory.value : '';
-      const signature = JSON.stringify([editor.documents, activeId, busy, view.value, search.value, sort.value, topic.value, categoryFilter, categoryVersion]);
+      const signature = JSON.stringify([ready, editor.documents, activeId, busy, view.value, search.value, sort.value, topic.value, categoryFilter, categoryVersion]);
       if (signature === renderedCards) return;
       renderedCards = signature;
+      renderLinks(editor, busy);
       const trash = view.value === 'trash';
       const all = editor.documents.filter(doc => Boolean(doc.trashedAt) === trash);
       view.options[1].textContent = `Trash (${editor.documents.filter(doc => doc.trashedAt).length})`;
@@ -669,6 +713,8 @@
     for (const field of [search, view, sort, topic]) {
       field.addEventListener(field === search ? 'input' : 'change', () => render(editor));
     }
+    linkTarget.addEventListener('change', () => { addLink.disabled = !linkTarget.value || linkTarget.disabled; });
+    addLink.addEventListener('click', () => editor.changeLink(linkTarget.value));
     libraryCategory?.addEventListener('change', () => render(editor));
     documentCategory?.addEventListener('change', () => {
       const active = editor.active;

@@ -133,7 +133,7 @@ const LIST_DOCUMENTS_SQL = `
 `;
 
 const GET_DOCUMENT_SQL = `
-  SELECT document_id, title, body, tags, revision
+  SELECT document_id, title, body, tags, links, revision
   FROM reciter_sync_documents
   WHERE account_id = $1 AND document_id = $2
   ORDER BY revision DESC
@@ -148,6 +148,7 @@ const INSERT_DOCUMENT_REVISION_SQL = `
     title,
     body,
     tags,
+    links,
     mutation_id,
     input_fingerprint
   )
@@ -158,6 +159,10 @@ const INSERT_DOCUMENT_REVISION_SQL = `
     $3,
     $4,
     $5::jsonb,
+    COALESCE($9::jsonb, (
+      SELECT links FROM reciter_sync_documents
+      WHERE account_id = $1 AND document_id = $2 AND revision = $6::bigint
+    ), '[]'::jsonb),
     $7,
     $8
   WHERE COALESCE((
@@ -166,11 +171,11 @@ const INSERT_DOCUMENT_REVISION_SQL = `
     WHERE account_id = $1 AND document_id = $2
   ), 0) = $6::bigint
   ON CONFLICT DO NOTHING
-  RETURNING document_id, title, body, tags, revision, mutation_id, input_fingerprint
+  RETURNING document_id, title, body, tags, links, revision, mutation_id, input_fingerprint
 `;
 
 const SELECT_MUTATION_RECEIPT_SQL = `
-  SELECT document_id, title, body, tags, revision, mutation_id, input_fingerprint
+  SELECT document_id, title, body, tags, links, revision, mutation_id, input_fingerprint
   FROM reciter_sync_documents
   WHERE account_id = $1 AND mutation_id = $2
   LIMIT 1
@@ -418,6 +423,14 @@ function validateDocumentId(value) {
 
 function validateDocumentPayload(body) {
   const id = validateDocumentId(body.id);
+  // Targets may be uploaded later. Never resolve them across accounts.
+  const links = body.links;
+  if (links !== undefined) {
+    if (!Array.isArray(links) || new Set(links).size !== links.length || links.includes(id)) {
+      throw new HttpError(400, "Document links must be unique and cannot include the source.");
+    }
+    links.forEach(validateDocumentId);
+  }
 
   if (
     typeof body.title !== "string" ||
@@ -471,13 +484,14 @@ function validateDocumentPayload(body) {
     title: body.title,
     text: body.text,
     tags,
+    links,
     baseRevision: body.baseRevision,
     mutationId: body.mutationId,
   };
 }
 
-function computeInputFingerprint({ id, title, text, tags, baseRevision }) {
-  const canonical = JSON.stringify({ id, title, text, tags, baseRevision });
+function computeInputFingerprint({ id, title, text, tags, links, baseRevision }) {
+  const canonical = JSON.stringify({ id, title, text, tags, links, baseRevision });
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
@@ -504,6 +518,7 @@ function formatDocumentRow(row) {
     title: row.title,
     text: row.body,
     tags: normalizeTagsOutput(row.tags),
+    links: row.links ?? [],
     revision: Number(row.revision),
   };
 }
@@ -689,6 +704,7 @@ async function handleDocuments(request, url, identity, getDatabase) {
       validated.baseRevision,
       validated.mutationId,
       fingerprint,
+      validated.links === undefined ? null : JSON.stringify(validated.links),
     ]);
   } catch {
     throw new HttpError(503, "Database service unavailable.");

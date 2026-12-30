@@ -12,6 +12,12 @@
   const MAX_TAG_LENGTH = 60;
   const MAX_CONFIRMATION_TOKEN_LENGTH = 4096;
 
+  function validLinks(doc) {
+    return doc.links === undefined || (Array.isArray(doc.links)
+      && new Set(doc.links).size === doc.links.length
+      && doc.links.every(id => typeof id === 'string' && DOCUMENT_ID_RE.test(id) && id !== doc.id));
+  }
+
   function validateSnapshot(doc) {
     if (!doc || typeof doc.id !== 'string' || !DOCUMENT_ID_RE.test(doc.id)) {
       throw new Error('Document ID must be 1 to 100 ASCII letters, digits, underscores, or dashes.');
@@ -25,6 +31,7 @@
     if (!Array.isArray(doc.tags) || doc.tags.length > MAX_TAGS) {
       throw new Error('A document can have at most 20 topic tags before uploading.');
     }
+    if (!validLinks(doc)) throw new Error('Remove invalid document links before uploading.');
     for (const tag of doc.tags) {
       if (typeof tag !== 'string' || tag.length < 1 || tag.length > MAX_TAG_LENGTH || tag.trim().length < 1) {
         throw new Error('Each topic tag must be 1 to 60 non-empty characters before uploading.');
@@ -38,6 +45,7 @@
       title: snapshot.title,
       text: snapshot.text,
       tags: snapshot.tags,
+      ...(snapshot.links?.length ? { links: snapshot.links } : {}),
       baseRevision,
     });
   }
@@ -87,6 +95,7 @@
       title: active.title,
       text: active.text,
       tags: normalizeTagsForFingerprint(active.tags),
+      links: active.links,
     }, pending.baseRevision) === pending.payloadFingerprint;
   }
 
@@ -104,6 +113,7 @@
     if (!raw || typeof raw !== 'object') return null;
     if (typeof raw.id !== 'string' || !DOCUMENT_ID_RE.test(raw.id)) return null;
     if (typeof raw.title !== 'string' || typeof raw.text !== 'string') return null;
+    if (!validLinks(raw)) return null;
     if (!Array.isArray(raw.tags) || raw.tags.some(tag => typeof tag !== 'string')) return null;
     if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) return null;
     return {
@@ -111,6 +121,7 @@
       title: raw.title,
       text: raw.text,
       tags: raw.tags.slice(),
+      links: raw.links?.slice() || [],
       revision: raw.revision,
     };
   }
@@ -415,6 +426,9 @@
       autoSyncQueued = autoSyncInFlight = false;
       currentUser = null;
       if (suggestionStatus) suggestionStatus.textContent = '';
+      suggestionChoice?.replaceChildren();
+      suggestionParent?.replaceChildren();
+      if (suggestionName) suggestionName.value = '';
       cloudDocs = [];
       emailInput.value = passwordInput.value = '';
       renderAuth();
@@ -644,6 +658,7 @@
             title: snapshot.title,
             text: snapshot.text,
             tags: snapshot.tags,
+            links: snapshot.links,
             baseRevision,
             mutationId,
           }),
@@ -1047,6 +1062,7 @@
               title: snapshot.title,
               text: snapshot.text,
               tags: snapshot.tags,
+              links: snapshot.links,
               baseRevision,
               mutationId,
             }),
