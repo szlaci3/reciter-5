@@ -11,6 +11,8 @@
   const MAX_TAGS = 20;
   const MAX_TAG_LENGTH = 60;
   const MAX_CONFIRMATION_TOKEN_LENGTH = 4096;
+  const SESSION_LOCK_NAME = 'reciter-cloud-session';
+  const SESSION_MARKER_KEY = 'reciter-cloud-session-change';
 
   function validLinks(doc) {
     return doc.links === undefined || (Array.isArray(doc.links)
@@ -139,7 +141,7 @@
     return user.email ? 'Signed in as ' + user.email : 'Signed in (account ' + user.id + ')';
   }
 
-  async function requestJson(url, options = {}) {
+  async function rawRequestJson(url, options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), REQUEST_TIMEOUT_MS);
     try {
@@ -224,6 +226,15 @@
     let lastObservedDocId = editor?.active?.id || null;
     let metaLoadEpoch = 0;
     let deferredRemote = null;
+    let sessionLockChain = Promise.resolve();
+    let restoreInFlight = null;
+    // A local logout vetoes restoration even if the server was offline.
+    // This marker never grants access or contains account credentials.
+    function signedOutLocally() {
+      try { return JSON.parse(window.localStorage.getItem(SESSION_MARKER_KEY))?.kind === 'logout'; }
+      catch { return false; }
+    }
+    let loggedOutOffline = signedOutLocally();
 
     function setStatus(message, isError = false) {
       statusEl.textContent = message;
@@ -232,6 +243,96 @@
 
     function isCurrent(epoch, accountId) {
       return epoch === sessionEpoch && Boolean(currentUser) && currentUser.id === accountId;
+    }
+
+    function withSessionLock(fn) {
+      const runInTab = () => {
+        const next = sessionLockChain.then(fn, fn);
+        sessionLockChain = next.catch(() => {});
+        return next;
+      };
+      if (typeof navigator !== 'undefined' && navigator.locks && typeof navigator.locks.request === 'function') {
+        return navigator.locks.request(SESSION_LOCK_NAME, runInTab);
+      }
+      return runInTab();
+    }
+
+    function notifySessionChange(kind) {
+      try {
+        window.localStorage?.setItem(
+          SESSION_MARKER_KEY,
+          JSON.stringify({ kind, at: Date.now(), nonce: Math.random().toString(36).slice(2) })
+        );
+      } catch {
+        // Ignore storage errors.
+      }
+    }
+
+    function postRestore(epoch) {
+      if (restoreInFlight && restoreInFlight.epoch === epoch) {
+        return restoreInFlight.promise;
+      }
+      const promise = withSessionLock(async () => {
+        if (epoch !== sessionEpoch || loggedOutOffline || signedOutLocally()) return { stale: true };
+        const res = await rawRequestJson(SESSION_URL, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ action: 'restore' }),
+        });
+        if (epoch !== sessionEpoch || loggedOutOffline || signedOutLocally()) return { stale: true };
+        if (!res.ok) {
+          return {
+            ok: false,
+            status: res.status,
+            error: res.data?.error || 'Could not restore cloud session.',
+          };
+        }
+        return { ok: true, user: sanitizeUser(res.data?.user) };
+      }).finally(() => {
+        if (restoreInFlight && restoreInFlight.promise === promise) {
+          restoreInFlight = null;
+        }
+      });
+      restoreInFlight = { epoch, promise };
+      return promise;
+    }
+
+    async function requestJson(url, options = {}) {
+      const requestAccountId = options.headers?.['X-Reciter-Account'];
+      if (url === SESSION_URL || !requestAccountId) {
+        return rawRequestJson(url, options);
+      }
+      const requestEpoch = sessionEpoch;
+      const result = await rawRequestJson(url, options);
+      if (result.status !== 401 || !isCurrent(requestEpoch, requestAccountId)) {
+        return result;
+      }
+      let restored;
+      try {
+        restored = await postRestore(requestEpoch);
+      } catch (error) {
+        sessionChecked = false;
+        return {
+          ok: false,
+          status: 503,
+          data: { error: error?.message || 'Could not verify cloud session. Please try again.' },
+        };
+      }
+      if (restored.stale || !isCurrent(requestEpoch, requestAccountId)) {
+        return result;
+      }
+      if (!restored.ok) {
+        sessionChecked = false;
+        return {
+          ok: false,
+          status: restored.status === 401 ? 503 : (restored.status || 503),
+          data: { error: restored.error || 'Could not verify cloud session. Please try again.' },
+        };
+      }
+      if (restored.user && restored.user.id === requestAccountId) {
+        return rawRequestJson(url, options);
+      }
+      return result;
     }
 
     function isOrdinaryActive() {
@@ -287,6 +388,10 @@
           if (isCurrent(context.epoch, context.accountId)) {
             suggestionStatus.textContent = 'Document or categories changed. Request a new suggestion.';
           }
+          return;
+        }
+        if (result.status === 401) {
+          await handleUnauthorized();
           return;
         }
         const suggestion = result.data?.suggestion;
@@ -435,8 +540,19 @@
     }
 
     async function activate(user, epoch) {
+      if (epoch !== sessionEpoch) return;
       clearAccount();
-      await editor?.changeAccount?.(user?.id ?? null);
+      try {
+        await editor?.changeAccount?.(user?.id ?? null);
+      } catch (error) {
+        // Another tab may already have swapped the IndexedDB generation.
+        // Never leave the previous account's library on screen after logout.
+        if (editor?.store?.accountId && editor.store.accountId !== user?.id) {
+          document.body.hidden = true;
+          window.location.reload();
+        }
+        throw error;
+      }
       if (epoch !== sessionEpoch) return;
       currentUser = user;
       renderAuth();
@@ -786,24 +902,26 @@
     }
 
     async function checkSession() {
+      if (loggedOutOffline || signedOutLocally()) return;
       const epoch = ++sessionEpoch;
       setBusy(true);
       setStatus('Checking cloud session…');
       try {
-        const res = await requestJson(SESSION_URL, { method: 'GET' });
-        if (epoch !== sessionEpoch) return;
-        sessionChecked = true;
+        const res = await postRestore(epoch);
+        if (res.stale || epoch !== sessionEpoch) return;
         if (!res.ok) {
-          await activate(null, epoch);
-          setStatus(res.data?.error || 'Could not check cloud session.', true);
+          sessionChecked = false;
+          setStatus(res.error || 'Could not check cloud session.', true);
           return;
         }
-        const user = sanitizeUser(res.data?.user);
+        sessionChecked = true;
+        const user = res.user;
         await activate(user, epoch);
         if (epoch !== sessionEpoch || user) return;
         setStatus('Sign up or log in to sync a selected document.');
       } catch (error) {
         if (epoch !== sessionEpoch) return;
+        sessionChecked = false;
         setStatus(error.message, true);
       } finally {
         if (epoch === sessionEpoch) {
@@ -905,12 +1023,15 @@
       setBusy(true);
       setStatus('Logging in…');
       try {
-        const res = await requestJson(SESSION_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'login', email, password }),
+        const res = await withSessionLock(() => {
+          if (epoch !== sessionEpoch) return null;
+          return rawRequestJson(SESSION_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'login', email, password }),
+          });
         });
-        if (epoch !== sessionEpoch) return;
+        if (!res || epoch !== sessionEpoch) return;
         if (!res.ok) {
           setStatus(res.data?.error || 'Invalid email or password.', true);
           return;
@@ -920,7 +1041,9 @@
           setStatus('Login did not return a valid account.', true);
           return;
         }
+        loggedOutOffline = false;
         sessionChecked = true;
+        notifySessionChange('login');
         await activate(user, epoch);
 
       } catch (error) {
@@ -942,13 +1065,18 @@
       setBusy(true);
       setStatus('Signing out…');
       try {
+        loggedOutOffline = true;
+        notifySessionChange('logout');
         await activate(null, epoch);
-        const res = await requestJson(SESSION_URL, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ action: 'logout' }),
+        const res = await withSessionLock(() => {
+          if (epoch !== sessionEpoch) return null;
+          return rawRequestJson(SESSION_URL, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ action: 'logout' }),
+          });
         });
-        if (epoch !== sessionEpoch) return;
+        if (!res || epoch !== sessionEpoch) return;
         if (!res.ok) {
           setStatus(res.data?.error || 'Could not confirm sign out on the server. Downloaded copies remain in this browser.', true);
           return;
@@ -1311,19 +1439,35 @@
     }
 
     function handleOnline() {
-      if (!editor || handlingConfirmation) return;
-      if (!currentUser) {
-        if (!sessionChecked && !busy && typeof editor.hasAnyCloudAutoSync === 'function') {
-          editor.hasAnyCloudAutoSync().then(hasAny => {
-            if (hasAny && !currentUser && !sessionChecked && !handlingConfirmation && !busy) {
-              checkSession();
-            }
-          }).catch(() => {});
-        }
+      if (!editor || handlingConfirmation || loggedOutOffline) return;
+      if (!sessionChecked && !busy) return checkSession();
+      if (currentUser && isOrdinaryActive()) reconcileSelectedDocument({ reason: 'online' });
+    }
+
+    function handleFocus() {
+      if (editor && !handlingConfirmation && !sessionChecked && !busy) checkSession();
+    }
+
+    async function handleStorage(event) {
+      if (event.key !== SESSION_MARKER_KEY) return;
+      const epoch = ++sessionEpoch;
+      loggedOutOffline = signedOutLocally();
+      sessionChecked = false;
+      setBusy(true);
+      try {
+        await activate(null, epoch);
+      } catch (error) {
+        if (epoch === sessionEpoch) setStatus(error.message, true);
         return;
+      } finally {
+        if (epoch === sessionEpoch) setBusy(false);
       }
-      if (!isOrdinaryActive()) return;
-      reconcileSelectedDocument({ reason: 'online' });
+      if (epoch !== sessionEpoch) return;
+      if (loggedOutOffline) {
+        setStatus('Signed out in another tab.');
+      } else if (!handlingConfirmation) {
+        await checkSession();
+      }
     }
 
     if (editor) {
@@ -1399,6 +1543,8 @@
       downloadBtn.disabled = busy || !editor || !docSelect.value;
     });
     window.addEventListener('online', handleOnline);
+    window.addEventListener('focus', handleFocus);
+    window.addEventListener('storage', handleStorage);
 
     renderAuth();
 

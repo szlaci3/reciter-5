@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "test": "node --test speech.test.js edge-speech.test.js library.test.js library-ui.test.js learning.test.js gemini.test.js category-suggestion.test.js",
+    "test": "node --test speech.test.js edge-speech.test.js library.test.js library-ui.test.js learning.test.js gemini.test.js category-suggestion.test.js session.test.js",
     "vendor": "node vendor.cjs",
     "build": "node build.cjs",
     "smoke:gemini": "node smoke-gemini.cjs"

@@ -742,7 +742,7 @@ test('article links sync before targets, survive account changes and stay remove
 
   let account = 'one', loseResponse = false;
   const handler = createHandler({
-    identity: { getUser: async () => ({ id: account }) },
+    identity: { getUser: async () => ({ id: account }), verifyRequestOrigin: async req => req.headers.get('origin') === origin },
     getDatabase: async () => db,
   });
   const origin = 'http://reciter.test';

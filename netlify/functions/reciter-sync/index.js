@@ -217,7 +217,102 @@ async function confirmNetlifyEmail(token) {
   throw new HttpError(503, "Authentication service unavailable.");
 }
 
-const defaultIdentity = { ...netlifyIdentity, confirmEmail: confirmNetlifyEmail };
+// Identity 2.0.1 uses session-only cookies and its refresh helper requires
+// both cookies. Use the same Identity grants even when only nf_refresh remains.
+const ACCESS_COOKIE = "nf_jwt";
+const REFRESH_COOKIE = "nf_refresh";
+const REFRESH_MAX_AGE_SECONDS = 30 * 24 * 60 * 60;
+const authUnavailable = () => new HttpError(503, "Authentication service unavailable.");
+
+function getNetlifyCookies() {
+  const cookies = globalThis.Netlify?.context?.cookies;
+  if (!cookies?.get || !cookies.set || !cookies.delete) throw authUnavailable();
+  return cookies;
+}
+
+function clearAuthCookies(cookies) {
+  cookies.delete(ACCESS_COOKIE);
+  cookies.delete(REFRESH_COOKIE);
+  return null;
+}
+
+async function fetchGoTrue(path, options) {
+  try {
+    const base = new URL(netlifyIdentity.getIdentityConfig().url);
+    if (base.protocol !== "https:") throw authUnavailable();
+    const res = await fetch(base.href.replace(/\/+$/, "") + path, {
+      ...options, redirect: "error", signal: AbortSignal.timeout(4000),
+    });
+    if ([401, 403].includes(res.status) || (path === "/token" && res.status === 400)) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (!res.ok) throw authUnavailable();
+    const data = await res.json();
+    if (!data || typeof data !== "object") throw authUnavailable();
+    return data;
+  } catch {
+    throw authUnavailable();
+  }
+}
+
+async function verifyGoTrueUser(accessToken) {
+  const data = await fetchGoTrue("/user", {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (!data) return null;
+  const user = sanitizeUser(data);
+  if (!user) throw authUnavailable();
+  return user;
+}
+
+async function exchangeGrant(cookies, params) {
+  const data = await fetchGoTrue("/token", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams(params).toString(),
+  });
+  if (!data) return null;
+  const accessToken = data.access_token;
+  const refreshToken = data.refresh_token || params.refresh_token;
+  if (typeof accessToken !== "string" || !accessToken.trim() ||
+      typeof refreshToken !== "string" || !refreshToken.trim()) throw authUnavailable();
+  const expiresIn = Number(data.expires_in);
+  const maxAge = Number.isSafeInteger(expiresIn) && expiresIn > 0 ? Math.min(expiresIn, 86400) : 3600;
+  const flags = { path: "/", httpOnly: true, secure: true, sameSite: "Lax" };
+  const persist = () => {
+    cookies.set({ ...flags, name: ACCESS_COOKIE, value: accessToken, maxAge });
+    cookies.set({ ...flags, name: REFRESH_COOKIE, value: refreshToken, maxAge: REFRESH_MAX_AGE_SECONDS });
+  };
+  // A successful refresh may have invalidated the old refresh token. Preserve
+  // the rotation even if /user is temporarily unavailable. Never infer a user.
+  if (params.grant_type === "refresh_token") persist();
+  const user = await verifyGoTrueUser(accessToken);
+  if (user && params.grant_type === "password") persist();
+  return user;
+}
+
+async function loginWithPersistentCookies(email, password) {
+  return exchangeGrant(getNetlifyCookies(), { grant_type: "password", username: email, password });
+}
+
+async function restoreSession() {
+  const cookies = getNetlifyCookies();
+  const accessToken = cookies.get(ACCESS_COOKIE);
+  if (accessToken) {
+    const user = await verifyGoTrueUser(accessToken);
+    if (user) return user;
+  }
+  const refreshToken = cookies.get(REFRESH_COOKIE);
+  if (!refreshToken) return accessToken ? clearAuthCookies(cookies) : null;
+  const user = await exchangeGrant(cookies, { grant_type: "refresh_token", refresh_token: refreshToken });
+  return user || clearAuthCookies(cookies);
+}
+
+const defaultIdentity = {
+  ...netlifyIdentity, confirmEmail: confirmNetlifyEmail,
+  login: loginWithPersistentCookies, restore: restoreSession,
+};
 
 function jsonResponse(status, payload, extraHeaders = null) {
   const headers = new Headers(BASE_HEADERS);
@@ -588,7 +683,8 @@ async function handleSession(request, identity) {
       let result;
       try {
         result = await identity.login(email, password);
-      } catch {
+      } catch (err) {
+        if (err instanceof HttpError) throw err;
         return jsonResponse(401, { error: "Invalid email or password." });
       }
       const user = sanitizeUser(result?.user ?? result);
@@ -624,6 +720,16 @@ async function handleSession(request, identity) {
           error: "This confirmation link is invalid or has expired.",
         });
       }
+      const user = sanitizeUser(result?.user ?? result);
+      return jsonResponse(200, { user });
+    }
+
+    if (action === "restore") {
+      if (typeof identity.restore !== "function") {
+        const user = await getAuthenticatedUser(identity, request);
+        return jsonResponse(200, { user });
+      }
+      const result = await identity.restore(request);
       const user = sanitizeUser(result?.user ?? result);
       return jsonResponse(200, { user });
     }
