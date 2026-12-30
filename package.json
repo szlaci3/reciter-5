@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
-    "test": "node --test speech.test.js edge-speech.test.js library.test.js library-ui.test.js learning.test.js gemini.test.js",
+    "test": "node --test speech.test.js edge-speech.test.js library.test.js library-ui.test.js learning.test.js gemini.test.js category-suggestion.test.js",
     "vendor": "node vendor.cjs",
     "build": "node build.cjs",
     "smoke:gemini": "node smoke-gemini.cjs"
@@ -15,6 +15,7 @@
     "ws": "^8.23.4"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "^0.6.4",
     "acorn": "8.15.0",
     "fake-indexeddb": "6.2.5",
     "jsdom": "26.1.0"

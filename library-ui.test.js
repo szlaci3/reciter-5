@@ -27,6 +27,9 @@ async function page(t, { legacy = 'Legacy title.\n\nLegacy second passage.', bef
   const instances = [];
   const Store = w.ReciterLibrary.LibraryStore;
   w.ReciterLibrary.LibraryStore = class extends Store { constructor(...args) { super(...args); instances.push(this); } };
+  const mount = w.mountLibrary;
+  let editor;
+  w.mountLibrary = async options => (editor = await mount(options));
   beforeApp?.(w);
   w.eval(source('app.js'));
   t.after(() => { instances.forEach(s => s.db.close()); w.close(); });
@@ -36,7 +39,7 @@ async function page(t, { legacy = 'Legacy title.\n\nLegacy second passage.', bef
   if (!/Library could not start/.test($('save-status').textContent)) await until(() => $('learning-section').dataset.ready === 'true');
   const edit = (id, text) => { $(id).value = text; $(id).dispatchEvent(new w.Event('input', { bubbles: true })); };
   const saved = () => until(() => $('save-status').textContent === 'Saved on this device');
-  return { w, $, edit, saved, spoken, store: instances[0], database: indexedDB, canceled: () => canceled };
+  return { w, $, edit, saved, editor, spoken, store: instances[0], database: indexedDB, canceled: () => canceled };
 }
 
 test('Automatic Play speaks while connecting; Connect preserves playback and Phone only cancels the wake', async t => {
@@ -626,4 +629,200 @@ test('Gemini selection plays adapter audio with same-origin requests and no nati
   assert.equal(calls[1].options.headers.Authorization, undefined);
   p.$('edge-audio').onended();
   assert.match(p.$('status').textContent, /Finished/);
+});
+
+test('Suggest category lets the reader ignore, edit and approve before assignment', async t => {
+  const { createHandler } = await import('./netlify/functions/reciter-sync/index.js');
+  const user = { id: 'test-reader' };
+  const models = [];
+  const handler = createHandler({
+    identity: { getUser: async () => user },
+    suggestionKey: () => 'synthetic-key',
+    getDatabase: () => assert.fail('Unexpected database call'),
+    requestGemini: async (url, options) => {
+      const body = JSON.parse(options.body);
+      if (body.model === 'gemini-decision-2') {
+        models.push('route');
+        return Response.json({ answers: { route: { choice: 'c0', confidence: 0.99 } } });
+      }
+      models.push('name');
+      const text = JSON.stringify({ kind: 'new', name: 'Birds', parentId: '' });
+      return Response.json({ candidates: [{ finishReason: 'STOP', content: { parts: [{ text }] } }] });
+    },
+  });
+  const { $, edit } = await page(t, { legacy: 'Migrating geese', beforeApp(w) {
+    w.eval(source('cloud-sync.js'));
+    w.fetch = async (path, options) => {
+      if (path === '/api/reciter/session') return Response.json({ user });
+      if (path !== '/api/reciter/category-suggestion') return Response.json({}, { status: 404 });
+      return handler(new Request(w.location.origin + path, {
+        method: options.method, body: options.body, headers: { ...options.headers, origin: w.location.origin },
+      }));
+    };
+  } });
+  $('cloud-sync-panel').open = true;
+  await until(() => !$('suggest-category').disabled);
+  async function suggest() {
+    $('suggest-category').click();
+    await until(() => !$('category-suggestion-review').hidden);
+  }
+  await suggest();
+  assert.equal($('category-suggestion-name').value, 'Birds');
+  $('ignore-category-suggestion').click();
+  assert.equal($('document-category').options.length, 1);
+  await suggest();
+  edit('category-suggestion-name', 'Wildlife');
+  $('apply-category-suggestion').click();
+  assert.equal($('document-category').selectedOptions[0].textContent, 'Wildlife');
+  const id = $('document-category').value;
+  await suggest();
+  assert.equal($('category-suggestion-choice').value, id);
+  assert.deepEqual(models, ['name', 'name', 'route']);
+});
+
+async function selectArticle(p, id) {
+  p.w.document.querySelector('[data-document-id="' + id + '"]').click();
+  await until(() => !p.$('material').disabled &&
+    p.w.document.querySelector('.document-card[aria-pressed=true]')?.dataset.documentId === id);
+}
+
+async function linkedPair(p) {
+  const { $, edit, saved, w } = p;
+  const selected = () => w.document.querySelector('.document-card[aria-pressed=true]').dataset.documentId;
+  edit('document-title', 'Article A');
+  edit('material', 'Synthetic source.');
+  await saved();
+  const a = selected();
+  $('new-document').click();
+  await until(() => !$('material').disabled && selected() !== a);
+  const b = selected();
+  edit('document-title', 'Article B');
+  edit('material', 'Synthetic target.');
+  await saved();
+  await selectArticle(p, a);
+  // Simulate metadata saved by the previous version without any link controls.
+  assert.equal(p.editor.changeLink(a), false);
+  await p.editor.changeLink(b);
+  assert.equal(p.editor.changeLink(b), false);
+  assert.deepEqual((await p.store.db.documents.get(a)).links, [b]);
+  assert.equal((await p.store.db.documents.get(b)).links, undefined);
+  return { a, b };
+}
+
+test('saved link metadata survives reload and edits without exposing the old controls', async t => {
+  const p = await page(t);
+  const { a, b } = await linkedPair(p);
+  await selectArticle(p, b);
+  p.edit('document-title', 'Revised B');
+  await p.saved();
+  await selectArticle(p, a);
+  p.store.db.close();
+  const q = await page(t, { database: p.database });
+  assert.equal(q.w.document.querySelector('#article-links, #link-target, #add-link, #linked-documents'), null);
+  assert.doesNotMatch(q.w.document.body.textContent, /Linked documents|Add link|Remove link|Open Revised B/);
+  q.edit('material', 'Revised source.');
+  await q.saved();
+  assert.deepEqual((await q.store.db.documents.get(a)).links, [b]);
+  await selectArticle(q, b);
+  assert.equal(q.$('material').value, 'Synthetic target.');
+  assert.equal((await q.store.db.documents.get(b)).title, 'Revised B');
+});
+
+test('article links sync before targets, survive account changes and stay removed after retries', async t => {
+  const { PGlite } = require('@electric-sql/pglite');
+  const { createHandler } = await import('./netlify/functions/reciter-sync/index.js');
+  const db = new PGlite();
+  t.after(() => db.close());
+  await db.exec(source('netlify/database/migrations/20261226130000_reciter_sync.sql'));
+  await db.exec("INSERT INTO reciter_sync_documents (account_id,document_id,revision,title,body,mutation_id,input_fingerprint) VALUES ('old','legacy',1,'Legacy','','m','f')");
+  const migration = source('netlify/database/migrations/20261228190000_article_links.sql');
+  await db.exec(migration);
+  await db.exec(migration);
+  assert.deepEqual((await db.query('SELECT links FROM reciter_sync_documents')).rows, [{ links: [] }]);
+
+  let account = 'one', loseResponse = false;
+  const handler = createHandler({
+    identity: { getUser: async () => ({ id: account }) },
+    getDatabase: async () => db,
+  });
+  const origin = 'http://reciter.test';
+  async function localFetch(url, options) {
+    if (url.endsWith('/category-suggestion')) {
+      return Response.json({ suggestion: { kind: 'new', name: 'Approved subject' } });
+    }
+    const response = await handler(new Request(origin + url, {
+      method: options.method, body: options.body, headers: { origin, ...options.headers },
+    }));
+    if (loseResponse && options.method === 'PUT' && response.ok) {
+      loseResponse = false;
+      throw new Error('Lost reply');
+    }
+    return response;
+  }
+  async function profile() {
+    let cloud;
+    const p = await page(t, { beforeApp(w) {
+      w.fetch = localFetch;
+      w.eval(source('cloud-sync.js'));
+      const mount = w.ReciterCloudSync.mount;
+      w.ReciterCloudSync.mount = options => (cloud = mount(options));
+    } });
+    await until(() => !p.$('cloud-upload').disabled && p.store.accountId === account);
+    p.cloud = cloud;
+    return p;
+  }
+  async function upload(p, expected = /^Uploaded/) {
+    p.$('cloud-upload').click();
+    await until(() => !p.$('cloud-upload').disabled);
+    assert.match(p.$('cloud-sync-status').textContent, expected);
+  }
+  const first = await profile();
+  const { a, b } = await linkedPair(first);
+  for (const links of [[a], [b, b], ['invalid id']]) {
+    const response = await localFetch('/api/reciter/documents', {
+      method: 'PUT', headers: { 'Content-Type': 'application/json', 'X-Reciter-Account': account },
+      body: JSON.stringify({ id: a, title: 'A', text: '', tags: [], links, mutationId: 'invalid', baseRevision: 0 }),
+    });
+    assert.equal(response.status, 400);
+  }
+  await upload(first);
+  const second = await profile();
+  const { $, cloud } = second;
+  await selectArticle(second, a);
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
+  assert.equal($('linked-documents'), null);
+  await selectArticle(first, b);
+  await upload(first);
+  await cloud.refreshDocuments();
+  $('cloud-document-select').value = b;
+  $('cloud-download').click();
+  await until(() => !$('cloud-download').disabled && $('document-title').value === 'Article B');
+  await selectArticle(second, a);
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
+  $('suggest-category').click();
+  await until(() => !$('category-suggestion-review').hidden);
+  assert.equal($('document-category').value, '');
+  $('apply-category-suggestion').click();
+  const category = $('document-category').value;
+  assert.ok(category);
+  account = 'two';
+  await cloud.checkSession();
+  assert.equal($('linked-documents'), null);
+  assert.doesNotMatch(second.w.document.body.textContent, /Article [AB]|Approved subject/);
+  assert.ok(!(await second.store.list()).some(doc => [a, b].includes(doc.id)));
+  account = 'one';
+  await cloud.checkSession();
+  await selectArticle(second, a);
+  assert.equal($('document-category').value, category);
+  assert.deepEqual((await second.store.db.documents.get(a)).links, [b]);
+  await second.editor.changeLink(b, true);
+  loseResponse = true;
+  await upload(second, /Network request failed/);
+  assert.equal(loseResponse, false);
+  await upload(second);
+  assert.equal($('document-category').value, category);
+  await selectArticle(first, a);
+  await upload(first, /conflict/);
+  const result = await db.query('SELECT links FROM reciter_sync_documents WHERE document_id = $1 ORDER BY revision', [a]);
+  assert.deepEqual(result.rows, [{ links: [b] }, { links: [] }]);
 });

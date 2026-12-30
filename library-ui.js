@@ -8,6 +8,377 @@
     let startupStep = 'loading library scripts';
     let transferBusy = false, importMode = null, pendingImport = null, downloadUrl = null, displayedVersion;
     const backupStatus = $('backup-status');
+    const libraryCategory = $('library-category');
+    const documentCategory = $('document-category');
+    const categoryNameInput = $('category-name');
+    const categoryParentSelect = $('category-parent');
+    const addCategoryBtn = $('add-category');
+    const categoryEditSelect = $('category-edit-select');
+    const categoryRenameInput = $('category-rename-input');
+    const renameCategoryBtn = $('rename-category');
+    const deleteCategoryBtn = $('delete-category');
+    const categoryStatus = $('category-status');
+
+    const MAX_CATEGORY_NAME_LENGTH = 100;
+    function createEmptyCategoryState() {
+      return { version: 1, categories: {}, assignments: {}, pendingCategories: {}, pendingAssignments: {} };
+    }
+    function categoryStorageKey(accountId) {
+      return 'reciter.categories.v1:' + (accountId ? encodeURIComponent(accountId) : '__local__');
+    }
+    function makeId(prefix) {
+      if (root.crypto && typeof root.crypto.randomUUID === 'function') {
+        return prefix + '_' + root.crypto.randomUUID().replace(/-/g, '');
+      }
+      return prefix + '_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 10);
+    }
+    function loadCategoryState(accountId) {
+      try {
+        if (!root.localStorage) return createEmptyCategoryState();
+        const raw = root.localStorage.getItem(categoryStorageKey(accountId));
+        if (!raw) return createEmptyCategoryState();
+        const parsed = JSON.parse(raw);
+        if (!parsed || typeof parsed !== 'object') return createEmptyCategoryState();
+        return {
+          version: 1,
+          categories: parsed.categories && typeof parsed.categories === 'object' ? parsed.categories : {},
+          assignments: parsed.assignments && typeof parsed.assignments === 'object' ? parsed.assignments : {},
+          pendingCategories: parsed.pendingCategories && typeof parsed.pendingCategories === 'object' ? parsed.pendingCategories : {},
+          pendingAssignments: parsed.pendingAssignments && typeof parsed.pendingAssignments === 'object' ? parsed.pendingAssignments : {},
+        };
+      } catch {
+        return createEmptyCategoryState();
+      }
+    }
+    function saveCategoryState(accountId, state) {
+      try {
+        if (!root.localStorage) return;
+        root.localStorage.setItem(categoryStorageKey(accountId), JSON.stringify(state));
+      } catch {
+        // Ignore storage errors so editing continues in memory.
+      }
+    }
+    let categoryAccountId = null;
+    let categoryState = createEmptyCategoryState();
+    let categoryVersion = 0;
+    function setCategoryMessage(message, isError = false) {
+      if (!categoryStatus) return;
+      categoryStatus.textContent = message;
+      categoryStatus.dataset.state = isError ? 'error' : 'info';
+    }
+    function activeCategories() {
+      return Object.values(categoryState.categories).filter(cat => cat && !cat.deleted);
+    }
+    function getSortedChoices() {
+      const all = activeCategories();
+      const parents = all.filter(cat => !cat.parentId).sort((a, b) => a.name.localeCompare(b.name));
+      const childrenByParent = new Map();
+      for (const cat of all) {
+        if (!cat.parentId) continue;
+        const list = childrenByParent.get(cat.parentId) || [];
+        list.push(cat);
+        childrenByParent.set(cat.parentId, list);
+      }
+      const choices = [];
+      for (const parent of parents) {
+        choices.push({ id: parent.id, name: parent.name, parentId: null, label: parent.name });
+        const children = (childrenByParent.get(parent.id) || []).sort((a, b) => a.name.localeCompare(b.name));
+        for (const child of children) {
+          choices.push({ id: child.id, name: child.name, parentId: parent.id, label: parent.name + ' / ' + child.name });
+        }
+      }
+      return choices;
+    }
+    function getTopLevelChoices() {
+      return activeCategories()
+        .filter(cat => !cat.parentId)
+        .sort((a, b) => a.name.localeCompare(b.name));
+    }
+    function categoryHasChildren(categoryId) {
+      return activeCategories().some(cat => cat.parentId === categoryId);
+    }
+    function categoryHasAssignments(categoryId) {
+      return Object.values(categoryState.assignments).some(item => item && item.categoryId === categoryId);
+    }
+    function findDuplicateName(name, parentId, excludeId = null) {
+      const target = name.toLowerCase();
+      return activeCategories().some(cat =>
+        cat.id !== excludeId
+        && (cat.parentId || null) === (parentId || null)
+        && cat.name.trim().toLowerCase() === target
+      );
+    }
+    function touchCategoryState() {
+      categoryVersion++;
+      saveCategoryState(categoryAccountId, categoryState);
+      if (editor) render(editor);
+    }
+    const categoryManager = {
+      getVersion() { return categoryVersion; },
+      getAccountId() { return categoryAccountId; },
+      getChoices() { return getSortedChoices(); },
+      getAssignedCategoryId(docId) {
+        if (!docId) return null;
+        const entry = categoryState.assignments[docId];
+        if (!entry || !entry.categoryId) return null;
+        const cat = categoryState.categories[entry.categoryId];
+        return cat && !cat.deleted ? cat.id : null;
+      },
+      matchesFilter(docId, filterId) {
+        if (!filterId) return true;
+        const assignedId = this.getAssignedCategoryId(docId);
+        if (!assignedId) return false;
+        if (assignedId === filterId) return true;
+        const filterCat = categoryState.categories[filterId];
+        if (!filterCat || filterCat.deleted || filterCat.parentId) return false;
+        const assignedCat = categoryState.categories[assignedId];
+        return Boolean(assignedCat && !assignedCat.deleted && assignedCat.parentId === filterId);
+      },
+      addCategory(rawName, rawParentId = '') {
+        const name = typeof rawName === 'string' ? rawName.trim() : '';
+        if (!name || name.length > MAX_CATEGORY_NAME_LENGTH) {
+          setCategoryMessage('Category name must be 1 to 100 non-empty characters.', true);
+          return { ok: false, error: 'Category name must be 1 to 100 non-empty characters.' };
+        }
+        const parentId = rawParentId ? String(rawParentId) : null;
+        if (parentId) {
+          const parent = categoryState.categories[parentId];
+          if (!parent || parent.deleted || parent.parentId) {
+            setCategoryMessage('Parent category must be an existing top-level category.', true);
+            return { ok: false, error: 'Parent category must be an existing top-level category.' };
+          }
+        }
+        if (findDuplicateName(name, parentId)) {
+          setCategoryMessage('A category with that name already exists under the selected parent.', true);
+          return { ok: false, error: 'Duplicate category name within the same parent.' };
+        }
+        const id = makeId('cat');
+        const mutationId = makeId('cmut');
+        categoryState.categories[id] = { id, name, parentId, deleted: false, revision: 0, updatedAt: Date.now() };
+        categoryState.pendingCategories[id] = { id, name, parentId, deleted: false, mutationId };
+        setCategoryMessage('Added category "' + name + '".');
+        touchCategoryState();
+        return { ok: true, id };
+      },
+      renameCategory(categoryId, rawName) {
+        const existing = categoryState.categories[categoryId];
+        if (!existing || existing.deleted) {
+          setCategoryMessage('Choose a category to rename.', true);
+          return { ok: false, error: 'Category not found.' };
+        }
+        const name = typeof rawName === 'string' ? rawName.trim() : '';
+        if (!name || name.length > MAX_CATEGORY_NAME_LENGTH) {
+          setCategoryMessage('New category name must be 1 to 100 non-empty characters.', true);
+          return { ok: false, error: 'New category name must be 1 to 100 non-empty characters.' };
+        }
+        if (findDuplicateName(name, existing.parentId, categoryId)) {
+          setCategoryMessage('Another category with that name already exists under the same parent.', true);
+          return { ok: false, error: 'Duplicate category name within the same parent.' };
+        }
+        const mutationId = makeId('cmut');
+        existing.name = name;
+        existing.updatedAt = Date.now();
+        categoryState.pendingCategories[categoryId] = {
+          id: existing.id,
+          name,
+          parentId: existing.parentId || null,
+          deleted: false,
+          mutationId,
+        };
+        setCategoryMessage('Renamed category to "' + name + '".');
+        touchCategoryState();
+        return { ok: true, id: categoryId };
+      },
+      deleteCategory(categoryId) {
+        const existing = categoryState.categories[categoryId];
+        if (!existing || existing.deleted) {
+          setCategoryMessage('Choose a category to delete.', true);
+          return { ok: false, error: 'Category not found.' };
+        }
+        if (categoryHasChildren(categoryId)) {
+          setCategoryMessage('Cannot delete a category that has child categories. Its children and documents were kept intact.', true);
+          return { ok: false, error: 'Category has child categories.' };
+        }
+        if (categoryHasAssignments(categoryId)) {
+          setCategoryMessage('Cannot delete a category that has assigned documents. Reassign or unassign them first.', true);
+          return { ok: false, error: 'Category has assigned documents.' };
+        }
+        if (!existing.revision) {
+          delete categoryState.categories[categoryId];
+          delete categoryState.pendingCategories[categoryId];
+        } else {
+          existing.deleted = true;
+          existing.updatedAt = Date.now();
+          categoryState.pendingCategories[categoryId] = {
+            id: existing.id,
+            name: existing.name,
+            parentId: existing.parentId || null,
+            deleted: true,
+            mutationId: makeId('cmut'),
+          };
+        }
+        if (libraryCategory && libraryCategory.value === categoryId) libraryCategory.value = '';
+        if (categoryEditSelect && categoryEditSelect.value === categoryId) categoryEditSelect.value = '';
+        setCategoryMessage('Deleted category "' + existing.name + '".');
+        touchCategoryState();
+        return { ok: true };
+      },
+      assignDocument(docId, rawCategoryId = '') {
+        if (!docId) return { ok: false, error: 'No document selected.' };
+        const categoryId = rawCategoryId ? String(rawCategoryId) : null;
+        if (categoryId) {
+          const cat = categoryState.categories[categoryId];
+          if (!cat || cat.deleted) {
+            setCategoryMessage('Selected category is unavailable.', true);
+            return { ok: false, error: 'Category not found.' };
+          }
+        }
+        const prev = categoryState.assignments[docId];
+        const prevRevision = prev && typeof prev.revision === 'number' ? prev.revision : 0;
+        if (categoryId === null && prevRevision === 0) {
+          delete categoryState.assignments[docId];
+          delete categoryState.pendingAssignments[docId];
+        } else {
+          categoryState.assignments[docId] = {
+            documentId: docId,
+            categoryId,
+            revision: prevRevision,
+            updatedAt: Date.now(),
+          };
+          categoryState.pendingAssignments[docId] = {
+            documentId: docId,
+            categoryId,
+            mutationId: makeId('cmut'),
+          };
+        }
+        touchCategoryState();
+        return { ok: true };
+      },
+      getPendingPayload() {
+        return {
+          categories: Object.values(categoryState.pendingCategories).map(item => ({ ...item })),
+          assignments: Object.values(categoryState.pendingAssignments).map(item => ({ ...item })),
+        };
+      },
+      applySyncResult(accountId, remote = {}, sentPayload = { categories: [], assignments: [] }) {
+        if ((accountId || null) !== categoryAccountId) return false;
+        const sentCatMutations = new Map((sentPayload.categories || []).map(item => [item.id, item.mutationId]));
+        const sentAssignMutations = new Map((sentPayload.assignments || []).map(item => [item.documentId, item.mutationId]));
+        for (const [id, sentMut] of sentCatMutations) {
+          if (categoryState.pendingCategories[id]?.mutationId === sentMut) {
+            delete categoryState.pendingCategories[id];
+          }
+        }
+        for (const [docId, sentMut] of sentAssignMutations) {
+          if (categoryState.pendingAssignments[docId]?.mutationId === sentMut) {
+            delete categoryState.pendingAssignments[docId];
+          }
+        }
+        const nextCategories = {};
+        for (const item of Array.isArray(remote.categories) ? remote.categories : []) {
+          if (!item || typeof item.id !== 'string') continue;
+          if (categoryState.pendingCategories[item.id]) {
+            nextCategories[item.id] = categoryState.categories[item.id];
+            continue;
+          }
+          nextCategories[item.id] = {
+            id: item.id,
+            name: item.name,
+            parentId: item.parentId || null,
+            deleted: Boolean(item.deleted),
+            revision: typeof item.revision === 'number' ? item.revision : 1,
+            updatedAt: Date.now(),
+          };
+        }
+        for (const id of Object.keys(categoryState.pendingCategories)) {
+          if (categoryState.categories[id]) nextCategories[id] = categoryState.categories[id];
+        }
+        categoryState.categories = nextCategories;
+        const nextAssignments = {};
+        for (const item of Array.isArray(remote.assignments) ? remote.assignments : []) {
+          if (!item || typeof item.documentId !== 'string') continue;
+          if (categoryState.pendingAssignments[item.documentId]) {
+            nextAssignments[item.documentId] = categoryState.assignments[item.documentId];
+            continue;
+          }
+          nextAssignments[item.documentId] = {
+            documentId: item.documentId,
+            categoryId: item.categoryId || null,
+            revision: typeof item.revision === 'number' ? item.revision : 1,
+            updatedAt: Date.now(),
+          };
+        }
+        for (const docId of Object.keys(categoryState.pendingAssignments)) {
+          if (categoryState.assignments[docId]) nextAssignments[docId] = categoryState.assignments[docId];
+        }
+        categoryState.assignments = nextAssignments;
+        if (libraryCategory && libraryCategory.value && (!categoryState.categories[libraryCategory.value] || categoryState.categories[libraryCategory.value].deleted)) {
+          libraryCategory.value = '';
+        }
+        touchCategoryState();
+        return true;
+      },
+      reloadForAccount(accountId) {
+        categoryAccountId = accountId || null;
+        categoryState = loadCategoryState(categoryAccountId);
+        if (libraryCategory) libraryCategory.value = '';
+        if (categoryEditSelect) categoryEditSelect.value = '';
+        if (categoryRenameInput) categoryRenameInput.value = '';
+        if (categoryNameInput) categoryNameInput.value = '';
+        if (categoryParentSelect) categoryParentSelect.value = '';
+        setCategoryMessage('');
+        categoryVersion++;
+      },
+    };
+    function renderCategoryControls(editorInstance) {
+      const busy = editorInstance.busy || transferBusy;
+      const active = editorInstance.active;
+      const ordinary = Boolean(active && !active.trashedAt && !active.learning);
+      const choices = getSortedChoices();
+      const topLevels = getTopLevelChoices();
+      if (libraryCategory) {
+        const prev = libraryCategory.value;
+        libraryCategory.replaceChildren(
+          new Option('All categories', ''),
+          ...choices.map(item => new Option(item.label, item.id))
+        );
+        libraryCategory.value = choices.some(item => item.id === prev) ? prev : '';
+        libraryCategory.disabled = !ready || busy;
+      }
+      if (documentCategory) {
+        documentCategory.replaceChildren(
+          new Option('Uncategorized', ''),
+          ...choices.map(item => new Option(item.label, item.id))
+        );
+        const assignedId = ordinary ? categoryManager.getAssignedCategoryId(active.id) : null;
+        documentCategory.value = assignedId || '';
+        documentCategory.disabled = !ready || busy || !ordinary;
+      }
+      if (categoryParentSelect) {
+        const prev = categoryParentSelect.value;
+        categoryParentSelect.replaceChildren(
+          new Option('No parent', ''),
+          ...topLevels.map(item => new Option(item.name, item.id))
+        );
+        categoryParentSelect.value = topLevels.some(item => item.id === prev) ? prev : '';
+        categoryParentSelect.disabled = !ready || busy;
+      }
+      if (categoryEditSelect) {
+        const prev = categoryEditSelect.value;
+        categoryEditSelect.replaceChildren(
+          new Option('Choose a category', ''),
+          ...choices.map(item => new Option(item.label, item.id))
+        );
+        categoryEditSelect.value = choices.some(item => item.id === prev) ? prev : '';
+        categoryEditSelect.disabled = !ready || busy;
+      }
+      if (categoryNameInput) categoryNameInput.disabled = !ready || busy;
+      if (addCategoryBtn) addCategoryBtn.disabled = !ready || busy;
+      const hasSelectedEdit = Boolean(categoryEditSelect && categoryEditSelect.value);
+      if (categoryRenameInput) categoryRenameInput.disabled = !ready || busy;
+      if (renameCategoryBtn) renameCategoryBtn.disabled = !ready || busy || !hasSelectedEdit;
+      if (deleteCategoryBtn) deleteCategoryBtn.disabled = !ready || busy || !hasSelectedEdit;
+    }
     function render(editor) {
       if (!ready) startupStep = 'displaying the library';
       const busy = editor.busy || transferBusy;
@@ -44,7 +415,9 @@
       else $('material-section').style.removeProperty('--document-color');
       $('editing-document').textContent = active ? active.title.trim() || 'Untitled document' : 'No document selected';
       // Keep existing buttons/focus while typing; update cards after saves.
-      const signature = JSON.stringify([editor.documents, activeId, busy, view.value, search.value, sort.value, topic.value]);
+      renderCategoryControls(editor);
+      const categoryFilter = libraryCategory ? libraryCategory.value : '';
+      const signature = JSON.stringify([ready, editor.documents, activeId, busy, view.value, search.value, sort.value, topic.value, categoryFilter, categoryVersion]);
       if (signature === renderedCards) return;
       renderedCards = signature;
       const trash = view.value === 'trash';
@@ -59,12 +432,15 @@
       topic.replaceChildren(new Option('All topics', ''), ...Array.from(topicNames)
         .sort((a, b) => a[1].localeCompare(b[1])).map(([key, name]) => new Option(name, key)));
       topic.value = chosenTag;
-      const visible = root.ReciterLibrary.visibleDocuments(editor.documents,
+      const baseVisible = root.ReciterLibrary.visibleDocuments(editor.documents,
         { trash, search: search.value, sort: sort.value, tag: topic.value });
-      const filtered = search.value.trim() || topic.value;
+      const visible = categoryFilter
+        ? baseVisible.filter(doc => !doc.learning && categoryManager.matchesFilter(doc.id, categoryFilter))
+        : baseVisible;
+      const filtered = search.value.trim() || topic.value || categoryFilter;
       $('document-count').textContent = `${filtered ? visible.length + ' of ' : ''}${all.length} ${all.length === 1 ? 'document' : 'documents'}${trash ? ' in Trash' : ''}`;
       $('library-empty').hidden = visible.length !== 0;
-      $('library-empty').textContent = all.length ? 'No documents match. Try a different search or topic.'
+      $('library-empty').textContent = all.length ? 'No documents match. Try a different search, topic, or category.'
         : trash ? 'Trash is empty.' : 'Your library is empty. Create a document or restore one from Trash.';
       $('selection-note').hidden = !active || visible.some(doc => doc.id === activeId);
       const focused = document.activeElement?.dataset.documentId;
@@ -130,6 +506,9 @@
       if (!root.indexedDB) throw new Error('IndexedDB is not available in this browser.');
       editor = new root.ReciterLibrary.LibraryEditor(new root.ReciterLibrary.LibraryStore(root.Dexie), render);
       await editor.initialize(initialText);
+      categoryManager.reloadForAccount(editor.store.accountId || null);
+      editor.categoryManager = categoryManager;
+      root.ReciterCategories = categoryManager;
       ready = true; render(editor);
     } catch (error) {
       const detail = `${error?.name || 'Error'}: ${error?.message || String(error)}`;
@@ -206,6 +585,7 @@
       backupStatus.textContent = '';
       view.value = 'library'; search.value = ''; topic.value = '';
       recover.hidden = !editor.store.hasRecovery || !!editor.store.accountId;
+      categoryManager.reloadForAccount(editor.store.accountId || null);
     }
     editor.onAccountChange = resetLibraryView;
     recover.hidden = !editor.store.hasRecovery;
@@ -289,6 +669,28 @@
     for (const field of [search, view, sort, topic]) {
       field.addEventListener(field === search ? 'input' : 'change', () => render(editor));
     }
+    libraryCategory?.addEventListener('change', () => render(editor));
+    documentCategory?.addEventListener('change', () => {
+      const active = editor.active;
+      if (!active || active.trashedAt || active.learning) return;
+      categoryManager.assignDocument(active.id, documentCategory.value);
+    });
+    addCategoryBtn?.addEventListener('click', () => {
+      const res = categoryManager.addCategory(categoryNameInput?.value || '', categoryParentSelect?.value || '');
+      if (res.ok && categoryNameInput) categoryNameInput.value = '';
+    });
+    categoryEditSelect?.addEventListener('change', () => {
+      const selected = categoryState.categories[categoryEditSelect.value];
+      if (categoryRenameInput) categoryRenameInput.value = selected && !selected.deleted ? selected.name : '';
+      renderCategoryControls(editor);
+    });
+    renameCategoryBtn?.addEventListener('click', () => {
+      const res = categoryManager.renameCategory(categoryEditSelect?.value || '', categoryRenameInput?.value || '');
+      if (res.ok && categoryRenameInput) categoryRenameInput.value = '';
+    });
+    deleteCategoryBtn?.addEventListener('click', () => {
+      categoryManager.deleteCategory(categoryEditSelect?.value || '');
+    });
     $('new-document').addEventListener('click', () => switchDocument());
     for (const action of ['duplicate', 'trash', 'restore', 'delete']) {
       $(action + '-document').addEventListener('click', () => organize(action));

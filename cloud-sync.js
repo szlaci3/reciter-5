@@ -2,6 +2,7 @@
 (function (root) {
   const SESSION_URL = '/api/reciter/session';
   const DOCUMENTS_URL = '/api/reciter/documents';
+  const CATEGORIES_URL = '/api/reciter/categories';
   const REQUEST_TIMEOUT_MS = 15000;
   const AUTO_SYNC_DEBOUNCE_MS = 400;
   const DOCUMENT_ID_RE = /^[A-Za-z0-9_-]{1,100}$/;
@@ -10,6 +11,12 @@
   const MAX_TAGS = 20;
   const MAX_TAG_LENGTH = 60;
   const MAX_CONFIRMATION_TOKEN_LENGTH = 4096;
+
+  function validLinks(doc) {
+    return doc.links === undefined || (Array.isArray(doc.links)
+      && new Set(doc.links).size === doc.links.length
+      && doc.links.every(id => typeof id === 'string' && DOCUMENT_ID_RE.test(id) && id !== doc.id));
+  }
 
   function validateSnapshot(doc) {
     if (!doc || typeof doc.id !== 'string' || !DOCUMENT_ID_RE.test(doc.id)) {
@@ -24,6 +31,7 @@
     if (!Array.isArray(doc.tags) || doc.tags.length > MAX_TAGS) {
       throw new Error('A document can have at most 20 topic tags before uploading.');
     }
+    if (!validLinks(doc)) throw new Error('Remove invalid document links before uploading.');
     for (const tag of doc.tags) {
       if (typeof tag !== 'string' || tag.length < 1 || tag.length > MAX_TAG_LENGTH || tag.trim().length < 1) {
         throw new Error('Each topic tag must be 1 to 60 non-empty characters before uploading.');
@@ -37,6 +45,7 @@
       title: snapshot.title,
       text: snapshot.text,
       tags: snapshot.tags,
+      ...(snapshot.links?.length ? { links: snapshot.links } : {}),
       baseRevision,
     });
   }
@@ -86,6 +95,7 @@
       title: active.title,
       text: active.text,
       tags: normalizeTagsForFingerprint(active.tags),
+      links: active.links,
     }, pending.baseRevision) === pending.payloadFingerprint;
   }
 
@@ -103,6 +113,7 @@
     if (!raw || typeof raw !== 'object') return null;
     if (typeof raw.id !== 'string' || !DOCUMENT_ID_RE.test(raw.id)) return null;
     if (typeof raw.title !== 'string' || typeof raw.text !== 'string') return null;
+    if (!validLinks(raw)) return null;
     if (!Array.isArray(raw.tags) || raw.tags.some(tag => typeof tag !== 'string')) return null;
     if (typeof raw.revision !== 'number' || !Number.isSafeInteger(raw.revision) || raw.revision < 1) return null;
     return {
@@ -110,6 +121,7 @@
       title: raw.title,
       text: raw.text,
       tags: raw.tags.slice(),
+      links: raw.links?.slice() || [],
       revision: raw.revision,
     };
   }
@@ -183,6 +195,14 @@
     const signoutBtn = document.getElementById('cloud-signout');
     const uploadBtn = document.getElementById('cloud-upload');
     const refreshBtn = document.getElementById('cloud-refresh');
+    const syncCategoriesBtn = document.getElementById('cloud-sync-categories');
+    const suggestBtn = document.getElementById('suggest-category');
+    const suggestionStatus = document.getElementById('category-suggestion-status');
+    const suggestionReview = document.getElementById('category-suggestion-review');
+    const suggestionChoice = document.getElementById('category-suggestion-choice');
+    const suggestionNew = document.getElementById('category-suggestion-new');
+    const suggestionName = document.getElementById('category-suggestion-name');
+    const suggestionParent = document.getElementById('category-suggestion-parent');
     const docSelect = document.getElementById('cloud-document-select');
     const downloadBtn = document.getElementById('cloud-download');
 
@@ -191,6 +211,9 @@
     let sessionEpoch = 0;
     let busy = false;
     let autoSyncInFlight = false;
+    let categorySyncInFlight = false;
+    let suggestionInFlight = false;
+    let suggestionContext = null;
     let autoSyncQueued = false;
     let autoSyncTimer = null;
     let cloudDocs = [];
@@ -214,6 +237,111 @@
     function isOrdinaryActive() {
       const active = editor?.active;
       return Boolean(active && !active.trashedAt && !active.learning);
+    }
+
+    function suggestionIsCurrent(context) {
+      const active = editor?.active;
+      return isCurrent(context.epoch, context.accountId) && isOrdinaryActive()
+        && editor.store.accountId === context.accountId
+        && editor.categoryManager?.getAccountId() === context.accountId
+        && active.id === context.docId && active.title === context.title && active.text === context.text
+        && editor.categoryManager.getVersion() === context.categoryVersion;
+    }
+
+    function renderSuggestion() {
+      if (!suggestBtn) return;
+      const canSuggest = currentUser && isOrdinaryActive() && editor.active.text.trim()
+        && editor.categoryManager?.getAccountId() === currentUser.id;
+      suggestBtn.disabled = !canSuggest || suggestionInFlight || busy || editor?.busy;
+      if (suggestionContext && !suggestionIsCurrent(suggestionContext)) {
+        suggestionContext = null;
+        suggestionStatus.textContent = currentUser ? 'Document or categories changed. Request a new suggestion.' : '';
+      }
+      suggestionReview.hidden = !suggestionContext;
+      suggestionReview.disabled = busy || Boolean(editor?.busy);
+    }
+
+    async function requestCategorySuggestion() {
+      if (suggestBtn.disabled) return;
+      const manager = editor.categoryManager;
+      const { id, title, text } = editor.active;
+      const categories = manager.getChoices();
+      const context = {
+        epoch: sessionEpoch, accountId: currentUser.id, docId: id,
+        title, text, categoryVersion: manager.getVersion(),
+      };
+      suggestionInFlight = true;
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Requesting a category suggestion…';
+      renderSuggestion();
+      try {
+        const result = await requestJson('/api/reciter/category-suggestion', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', 'X-Reciter-Account': context.accountId },
+          body: JSON.stringify({
+            title, text: text.slice(0, 6000),
+            categories: categories.map(({ id, name, parentId }) => ({ id, name, parentId })),
+          }),
+        });
+        if (!suggestionIsCurrent(context)) {
+          if (isCurrent(context.epoch, context.accountId)) {
+            suggestionStatus.textContent = 'Document or categories changed. Request a new suggestion.';
+          }
+          return;
+        }
+        const suggestion = result.data?.suggestion;
+        if (!result.ok || !suggestion) {
+          suggestionStatus.textContent = result.data?.error || 'No suggestion available. You can still organize manually.';
+          return;
+        }
+
+        suggestionChoice.replaceChildren(...categories.map(category => new Option(category.label, category.id)),
+          new Option('Create new category', ''));
+        suggestionParent.replaceChildren(new Option('No parent', ''),
+          ...categories.filter(category => !category.parentId).map(category => new Option(category.name, category.id)));
+        suggestionChoice.value = suggestion.kind === 'existing' ? suggestion.categoryId : '';
+        suggestionName.value = suggestion.name || '';
+        suggestionParent.value = suggestion.parentId || '';
+        suggestionNew.hidden = Boolean(suggestionChoice.value);
+        suggestionContext = context;
+        suggestionStatus.textContent = 'Review, edit or ignore the suggestion.';
+        renderSuggestion();
+        suggestionChoice.focus();
+      } catch {
+        if (isCurrent(context.epoch, context.accountId)) {
+          suggestionStatus.textContent = 'Could not get a suggestion. You can still organize manually.';
+        }
+      } finally {
+        suggestionInFlight = false;
+        renderSuggestion();
+      }
+    }
+
+    function applyCategorySuggestion() {
+      if (!suggestionContext || busy || editor.busy) return;
+      if (!suggestionIsCurrent(suggestionContext)) {
+        renderSuggestion();
+        return;
+      }
+      const manager = editor.categoryManager;
+      const docId = suggestionContext.docId;
+      let categoryId = suggestionChoice.value;
+      if (!categoryId) {
+        const created = manager.addCategory(suggestionName.value, suggestionParent.value);
+        if (!created.ok) {
+          suggestionStatus.textContent = created.error;
+          return;
+        }
+        categoryId = created.id;
+      }
+      const assigned = manager.assignDocument(docId, categoryId);
+      if (!assigned.ok) {
+        suggestionStatus.textContent = assigned.error;
+        return;
+      }
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Category assigned locally. Use Sync categories to share it across devices.';
+      renderSuggestion();
     }
 
     function clearAutoSyncTimer() {
@@ -282,8 +410,10 @@
       signoutBtn.disabled = busy;
       uploadBtn.disabled = busy || !signedIn || !editor;
       refreshBtn.disabled = busy || !signedIn;
+      if (syncCategoriesBtn) syncCategoriesBtn.disabled = busy || categorySyncInFlight || !signedIn || !editor?.categoryManager;
       renderAutoSyncControls();
       renderCloudDocuments();
+      renderSuggestion();
     }
 
     function clearAccount() {
@@ -295,6 +425,10 @@
       metaLoadEpoch++;
       autoSyncQueued = autoSyncInFlight = false;
       currentUser = null;
+      if (suggestionStatus) suggestionStatus.textContent = '';
+      suggestionChoice?.replaceChildren();
+      suggestionParent?.replaceChildren();
+      if (suggestionName) suggestionName.value = '';
       cloudDocs = [];
       emailInput.value = passwordInput.value = '';
       renderAuth();
@@ -524,6 +658,7 @@
             title: snapshot.title,
             text: snapshot.text,
             tags: snapshot.tags,
+            links: snapshot.links,
             baseRevision,
             mutationId,
           }),
@@ -927,6 +1062,7 @@
               title: snapshot.title,
               text: snapshot.text,
               tags: snapshot.tags,
+              links: snapshot.links,
               baseRevision,
               mutationId,
             }),
@@ -964,6 +1100,62 @@
         setStatus(error.message || 'Upload failed.', true);
       } finally {
         if (epoch === sessionEpoch) setBusy(false);
+      }
+    }
+
+    async function syncCategories() {
+      if (!currentUser) {
+        setStatus('Log in first to sync categories.', true);
+        return;
+      }
+      if (!editor?.categoryManager) {
+        setStatus('Category manager is unavailable.', true);
+        return;
+      }
+      if (categorySyncInFlight) return;
+      const epoch = sessionEpoch;
+      const accountId = currentUser.id;
+      categorySyncInFlight = true;
+      renderAuth();
+      setStatus('Syncing categories…');
+      try {
+        const pending = editor.categoryManager.getPendingPayload();
+        const hasPending = pending.categories.length > 0 || pending.assignments.length > 0;
+        const res = hasPending
+          ? await requestJson(CATEGORIES_URL, {
+              method: 'PUT',
+              headers: {
+                'Content-Type': 'application/json',
+                'X-Reciter-Account': accountId,
+              },
+              body: JSON.stringify(pending),
+            })
+          : await requestJson(CATEGORIES_URL, {
+              method: 'GET',
+              headers: { 'X-Reciter-Account': accountId },
+            });
+        if (!isCurrent(epoch, accountId)) return;
+        if (res.status === 401) {
+          handleUnauthorized();
+          return;
+        }
+        if (!res.ok) {
+          setStatus(res.data?.error || 'Could not sync categories. Your local changes are saved and you can retry.', true);
+          return;
+        }
+        editor.categoryManager.applySyncResult(accountId, res.data || {}, hasPending ? pending : { categories: [], assignments: [] });
+        const count = Array.isArray(res.data?.categories)
+          ? res.data.categories.filter(cat => !cat.deleted).length
+          : 0;
+        setStatus('Categories synced (' + count + ' ' + (count === 1 ? 'category' : 'categories') + ').');
+      } catch (error) {
+        if (!isCurrent(epoch, accountId)) return;
+        setStatus((error.message || 'Could not sync categories.') + ' Your local changes are saved and you can retry.', true);
+      } finally {
+        if (epoch === sessionEpoch) {
+          categorySyncInFlight = false;
+          renderAuth();
+        }
       }
     }
 
@@ -1161,6 +1353,7 @@
       const prevOnStateChange = editor.onStateChange;
       editor.onStateChange = inst => {
         prevOnStateChange?.(inst);
+        renderSuggestion();
         const nextDocId = inst?.active?.id || null;
         if (nextDocId !== lastObservedDocId) {
           lastObservedDocId = nextDocId;
@@ -1190,6 +1383,16 @@
     loginBtn.addEventListener('click', login);
     signoutBtn.addEventListener('click', signout);
     refreshBtn.addEventListener('click', () => refreshDocuments());
+    syncCategoriesBtn?.addEventListener('click', syncCategories);
+    suggestBtn?.addEventListener('click', requestCategorySuggestion);
+    suggestionChoice?.addEventListener('change', () => { suggestionNew.hidden = Boolean(suggestionChoice.value); });
+    document.getElementById('apply-category-suggestion')?.addEventListener('click', applyCategorySuggestion);
+    document.getElementById('ignore-category-suggestion')?.addEventListener('click', () => {
+      suggestionContext = null;
+      suggestionStatus.textContent = 'Suggestion ignored.';
+      renderSuggestion();
+      suggestBtn.focus();
+    });
     uploadBtn.addEventListener('click', uploadSelected);
     downloadBtn.addEventListener('click', downloadSelected);
     docSelect.addEventListener('change', () => {
@@ -1212,7 +1415,7 @@
       }).catch(() => {});
     }
 
-    return { checkSession, refreshDocuments, onPlaybackChange, reconcileSelectedDocument };
+    return { checkSession, refreshDocuments, syncCategories, onPlaybackChange, reconcileSelectedDocument };
   }
 
   const api = { mount };
