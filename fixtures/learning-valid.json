@@ -1,0 +1,175 @@
+{
+  "version": 1,
+  "input": {
+    "accountId": "demo",
+    "localDate": "2026-03-02",
+    "timeZone": "UTC",
+    "now": "2026-03-02T09:00:00Z",
+    "packageId": "pkg-2",
+    "mode": "propose",
+    "inbox": [],
+    "topics": [
+      {
+        "accountId": "demo",
+        "id": "topic-1",
+        "kind": "repertoire",
+        "title": "Demo Topic",
+        "originalId": "orig-1",
+        "optedIn": true
+      }
+    ],
+    "originals": [
+      {
+        "accountId": "demo",
+        "id": "orig-1",
+        "topicId": "topic-1",
+        "revision": 1,
+        "textHash": "a1b2c3d4",
+        "normalizedLength": 100,
+        "contentLengthPct": 100
+      }
+    ],
+    "variants": [
+      {
+        "accountId": "demo",
+        "id": "var-full-1",
+        "topicId": "topic-1",
+        "kind": "full",
+        "targetStage": "initial_full",
+        "originalId": "orig-1",
+        "originalTextHash": "a1b2c3d4",
+        "textHash": "a1b2c3d4",
+        "normalizedLength": 100,
+        "contentLengthPct": 100
+      }
+    ],
+    "schedules": [
+      {
+        "accountId": "demo",
+        "topicId": "topic-1",
+        "status": "active",
+        "stage": "repeat_full",
+        "dueDate": "2026-03-02",
+        "lastCompletedAt": "2026-03-01T08:10:00Z",
+        "completedStage": "initial_full"
+      }
+    ],
+    "draft": null,
+    "packages": [
+      {
+        "accountId": "demo",
+        "id": "pkg-1",
+        "localDate": "2026-03-01",
+        "revision": 1,
+        "entries": [
+          {
+            "accountId": "demo",
+            "occurrenceId": "occ-1",
+            "topicId": "topic-1",
+            "variantId": "var-full-1",
+            "textHash": "a1b2c3d4",
+            "group": "new",
+            "resumeOffset": 0
+          }
+        ]
+      },
+      {
+        "accountId": "demo",
+        "id": "pkg-2",
+        "localDate": "2026-03-02",
+        "revision": 1,
+        "entries": [
+          {
+            "accountId": "demo",
+            "occurrenceId": "occ-2",
+            "topicId": "topic-1",
+            "variantId": "var-full-1",
+            "textHash": "a1b2c3d4",
+            "group": "review",
+            "resumeOffset": 0,
+            "dueDate": "2026-03-02",
+            "overdue": false
+          }
+        ]
+      }
+    ],
+    "progressEvents": [
+      {
+        "accountId": "demo",
+        "eventId": "evt-1",
+        "occurrenceId": "occ-1",
+        "topicId": "topic-1",
+        "variantId": "var-full-1",
+        "textHash": "a1b2c3d4",
+        "offset": 100,
+        "heardThrough": 100,
+        "completedAt": "2026-03-01T08:10:00Z",
+        "updatedAt": "2026-03-01T08:10:00Z"
+      },
+      {
+        "accountId": "demo",
+        "eventId": "evt-2",
+        "occurrenceId": "occ-2",
+        "topicId": "topic-1",
+        "variantId": "var-full-1",
+        "textHash": "a1b2c3d4",
+        "offset": 40,
+        "heardThrough": 40,
+        "completedAt": null,
+        "updatedAt": "2026-03-02T08:30:00Z"
+      }
+    ],
+    "selections": [],
+    "carryDecisions": [],
+    "overrides": []
+  },
+  "output": {
+    "draft": null,
+    "proposedPackage": {
+      "accountId": "demo",
+      "id": "pkg-2",
+      "localDate": "2026-03-02",
+      "revision": 2,
+      "entries": [
+        {
+          "accountId": "demo",
+          "occurrenceId": "occ-2",
+          "topicId": "topic-1",
+          "variantId": "var-full-1",
+          "textHash": "a1b2c3d4",
+          "group": "review",
+          "resumeOffset": 40,
+          "dueDate": "2026-03-02",
+          "overdue": false
+        }
+      ]
+    },
+    "entries": [
+      {
+        "accountId": "demo",
+        "occurrenceId": "occ-2",
+        "topicId": "topic-1",
+        "variantId": "var-full-1",
+        "textHash": "a1b2c3d4",
+        "group": "review",
+        "resumeOffset": 40,
+        "dueDate": "2026-03-02",
+        "overdue": false
+      }
+    ],
+    "carried": [],
+    "reviewProposals": [
+      {
+        "accountId": "demo",
+        "topicId": "topic-1",
+        "stage": "repeat_full",
+        "dueDate": "2026-03-02",
+        "overdue": false,
+        "variantId": "var-full-1"
+      }
+    ],
+    "retirementUpdates": [],
+    "warnings": [],
+    "conflicts": []
+  }
+}

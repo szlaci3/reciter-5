@@ -197,6 +197,19 @@
       link.href = downloadUrl; link.download = 'reciter-progress-' + new Date().toISOString().slice(0, 10) + '.json'; link.hidden = false; previous.replaceWith(link);
       message('Tap Save progress file, then give it to Codex when preparing your next package.');
     });
+    const previousAccountChange = editor.onAccountChange;
+    editor.onAccountChange = () => {
+      plan = snapshot = null;
+      opened.clear();
+      $('package-review').hidden = true;
+      $('package-summary').textContent = '';
+      if (downloadUrl) URL.revokeObjectURL(downloadUrl);
+      downloadUrl = null;
+      $('download-progress').hidden = true;
+      $('download-progress').removeAttribute('href');
+      previousAccountChange?.();
+      refresh();
+    };
     const previousChanged = editor.changed;
     editor.changed = value => { previousChanged(value); buttons(); refresh(); };
     $('rate').addEventListener('input', () => { if (snapshot) render(); });

@@ -51,7 +51,17 @@
     if (!value || !id(value.eventId) || !id(value.occurrenceId) || !id(value.topicId) || !hash(value.textHash)
       || !integer(value.offset) || !integer(value.heardThrough) || !integer(value.updatedAt)
       || !(value.completedAt === null || (integer(value.completedAt) && value.completedAt > 0 && value.completedAt <= value.updatedAt))) fail('invalid progress.');
-    return Object.fromEntries(['eventId', 'occurrenceId', 'topicId', 'textHash', 'offset', 'heardThrough', 'completedAt', 'updatedAt'].map(k => [k, value[k]]));
+    const record = Object.fromEntries(['eventId', 'occurrenceId', 'topicId', 'textHash', 'offset', 'heardThrough', 'completedAt', 'updatedAt'].map(k => [k, value[k]]));
+    if (value.planner) {
+      const { accountId, occurrenceId, topicId, variantId, originalId, originalTextHash } = value.planner;
+      const { key } = adapter();
+      if (![accountId, occurrenceId, topicId, variantId, originalId].every(v => typeof v === 'string' && v)
+        || !hash(originalTextHash) || key('listen', accountId, occurrenceId) !== record.occurrenceId
+        || key('variants', accountId, variantId) !== record.topicId) fail('invalid planner identity.');
+      record.planner = { accountId, occurrenceId, topicId, variantId, originalId, originalTextHash };
+      if (value.sourceEventId) record.sourceEventId = value.sourceEventId;
+    }
+    return record;
   }
   function backupExtras(value, documents) {
     if (!Array.isArray(value.packages) || !Array.isArray(value.progress)) fail('backup needs package and progress arrays.');
@@ -77,6 +87,43 @@
     return { topicId: value.topicId, revision: value.revision, textHash: value.textHash, title: value.title,
       contentLengthPct: value.contentLengthPct, sources: [...value.sources] };
   }
+  const adapter = () => root.ReciterPlan || require('./learning-plan.js');
+  function prepare(value, accountId) {
+    checkSize(value);
+    if (value?.format === 'reciter-plan') {
+      const adapted = adapter().adapt(value, accountId);
+      return { ...validatePackage(adapted), seeds: adapted.seeds.map(progress) };
+    }
+    const data = validatePackage(value);
+    if ([data.package.id, ...data.topics.map(t => t.id), ...data.package.entries.map(e => e.occurrenceId)]
+      .some(id => id.startsWith('b47_'))) fail('reserved planner identity.');
+    return data;
+  }
+
+  async function reconcile(db, data, packs) {
+    const retired = new Set();
+    const planned = new Map(data.seeds.map(p => [p.planner.topicId, p]));
+    for (const old of await db.progress.toArray()) {
+      if (!old.planner) continue;
+      const next = planned.get(old.planner.topicId);
+      if (!next) continue;
+      if (old.planner.originalId !== next.planner.originalId || old.planner.originalTextHash !== next.planner.originalTextHash)
+        fail('original changed.');
+      if (old.occurrenceId === next.occurrenceId) {
+        if (old.topicId !== next.topicId || old.textHash !== next.textHash) fail('occurrence changed.');
+      } else if (!old.completedAt) retired.add(old.occurrenceId);
+    }
+    // Old cards must not resurrect a removed checkpoint or leave dangling backup references.
+    if (!retired.size) return;
+    if (packs.some(p => p.date > data.package.date && p.entries.some(e => retired.has(e.occurrenceId))))
+      fail('cannot replace a newer listening position.');
+    await db.progress.bulkDelete([...retired]);
+    for (const pack of packs) {
+      const entries = pack.entries.filter(e => !retired.has(e.occurrenceId));
+      if (entries.length !== pack.entries.length) await db.packages.put({ ...pack, entries });
+    }
+  }
+
   function install(Store, newId) {
     Object.assign(Store.prototype, {
       async learningSnapshot() {
@@ -86,13 +133,13 @@
         });
       },
       async preparePackage(value) {
-        const data = validatePackage(value), snapshot = await this.learningSnapshot();
-        return { data, dataToken: JSON.stringify(data), token: JSON.stringify([snapshot.documents, snapshot.packages]),
+        const data = prepare(value, this.accountId), snapshot = await this.learningSnapshot();
+        return { data, source: data.seeds ? value : null, dataToken: JSON.stringify(data), token: JSON.stringify([snapshot.documents, snapshot.packages]),
           added: data.topics.filter(t => !snapshot.documents.some(d => d.id === t.id)).length,
           updated: data.topics.filter(t => snapshot.documents.some(d => d.id === t.id)).length };
       },
       async applyPackage(plan) {
-        const data = validatePackage(plan.data);
+        const data = prepare(plan.source || plan.data, this.accountId);
         if (JSON.stringify(data) !== plan.dataToken) fail('package changed after review.');
         return this.db.transaction('rw', this.db.documents, this.db.packages, this.db.progress, this.db.meta, async () => {
           await this.assertGeneration();
@@ -120,10 +167,14 @@
                 contentLengthPct: t.contentLengthPct, sources: t.sources } });
             await this.db.documents.put(doc);
           }
+          if (data.seeds) await reconcile(this.db, data, packs);
           for (const e of data.package.entries) {
             const t = data.topics.find(t => t.id === e.topicId), old = await this.db.progress.get(e.occurrenceId);
             if (old && old.topicId !== e.topicId) fail('occurrence ID belongs to another topic.');
-            if (!old || old.textHash !== t.textHash) await this.db.progress.put({ eventId: newId(), occurrenceId: e.occurrenceId,
+            const seed = data.seeds?.find(p => p.occurrenceId === e.occurrenceId);
+            if (seed && old && JSON.stringify(old.planner) !== JSON.stringify(seed.planner)) fail('occurrence identity changed.');
+            if (seed && !old) await this.db.progress.put(seed);
+            else if (!old || old.textHash !== t.textHash) await this.db.progress.put({ eventId: newId(), occurrenceId: e.occurrenceId,
               topicId: e.topicId, textHash: t.textHash, offset: 0, heardThrough: 0, completedAt: null, updatedAt: Date.now() });
           }
           await this.db.packages.put(data.package);
@@ -136,10 +187,15 @@
         return this.db.transaction('rw', this.db.documents, this.db.progress, this.db.meta, async () => {
           await this.assertGeneration();
           const p = progress(value), doc = await this.db.documents.get(p.topicId), old = await this.db.progress.get(p.occurrenceId);
-          if (!doc || doc.trashedAt || fingerprint(doc.text) !== p.textHash || !old || old.textHash !== p.textHash) fail('topic changed during playback.');
+          if (!doc || doc.trashedAt || fingerprint(doc.text) !== p.textHash || !old || old.topicId !== p.topicId || old.textHash !== p.textHash) fail('topic changed during playback.');
           const length = normalized(doc.text).length;
           if (p.offset > length || p.heardThrough > length || (p.completedAt && p.heardThrough !== length)) fail('invalid completion/checkpoint.');
           // Serialize checkpoints; preserve completion and coverage across tabs/replays.
+          if (old.planner) {
+            p.planner = old.planner;
+            delete p.sourceEventId;
+          }
+          else if (p.planner) fail('unexpected planner identity.');
           p.heardThrough = Math.max(p.heardThrough, old.heardThrough);
           p.completedAt = old.completedAt || p.completedAt;
           p.updatedAt = Math.max(Date.now(), p.updatedAt, old.updatedAt + 1, p.completedAt || 0);
@@ -161,7 +217,9 @@
       },
       async exportProgress() {
         const snapshot = await this.learningSnapshot();
-        return { format: 'reciter-progress', version: 1, events: snapshot.progress.map(progress) };
+        const events = snapshot.progress.map(progress);
+        return { format: 'reciter-progress', version: 1, events,
+          ...(events.some(p => p.planner) ? { progressEvents: adapter().events(events) } : {}) };
       }
     });
   }

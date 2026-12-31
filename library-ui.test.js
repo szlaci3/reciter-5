@@ -23,7 +23,7 @@ async function page(t, { legacy = 'Legacy title.\n\nLegacy second passage.', bef
   w.HTMLMediaElement.prototype.pause = function () {};
   w.HTMLMediaElement.prototype.play = async function () {};
   w.localStorage.setItem('reciter-listening-v1', JSON.stringify({ text: legacy, source: 'browser' }));
-  for (const name of ['dexie.js', 'learning.js', 'library.js', 'library-ui.js', 'speech.js', 'edge-speech.js', 'package-ui.js']) w.eval(source(name));
+  for (const name of ['dexie.js', 'learning.js', 'library.js', 'library-ui.js', 'speech.js', 'edge-speech.js', 'package-ui.js']) w.eval(name === 'learning.js' ? require('./build.cjs').browserLearning() : source(name));
   const instances = [];
   const Store = w.ReciterLibrary.LibraryStore;
   w.ReciterLibrary.LibraryStore = class extends Store { constructor(...args) { super(...args); instances.push(this); } };
@@ -825,4 +825,71 @@ test('article links sync before targets, survive account changes and stay remove
   await upload(first, /conflict/);
   const result = await db.query('SELECT links FROM reciter_sync_documents WHERE document_id = $1 ORDER BY revision', [a]);
   assert.deepEqual(result.rows, [{ links: [b] }, { links: [] }]);
+});
+
+async function importMorning(p, data) {
+  await loadPackage(p, data);
+  assert.equal(p.$('package-review').hidden, false, p.$('package-status').textContent);
+  await until(() => !p.$('apply-package').disabled);
+  p.$('apply-package').click();
+  await until(() => !p.$('import-package').disabled);
+  assert.match(p.$('package-status').textContent, /Package imported/);
+  await until(() => p.w.document.querySelector('[data-package-play]:not(:disabled)'));
+}
+test('offline morning file plays in planner order, resumes UTF-16 carry and exports stable identities', async t => {
+  const p = await page(t), data = JSON.parse(source('fixtures/morning.json'));
+  await p.editor.changeAccount('demo');
+  await importMorning(p, data);
+  const before = await p.store.learningSnapshot();
+  await importMorning(p, data);
+  assert.deepEqual(await p.store.learningSnapshot(), before);
+  const { progressEvents } = await p.store.exportProgress();
+  const prior = progressEvents.find(e => e.occurrenceId === 'prior');
+  assert.equal(prior.updatedAt, '2026-03-01T08:00:00.123Z');
+  assert.equal(prior.eventId, 'saved:1');
+  assert.equal(prior.offset, 4);
+  assert.equal(progressEvents.find(e => e.occurrenceId === 'morning:due:review').variantId, 'due-half');
+  assert.ok(before.documents.some(d => d.text === data.texts.originals[2].text));
+  p.w.document.querySelector('[data-package-play]').click();
+  for (const [i, expected] of ['Begin here.', 'Continue here.', 'Short review.'].entries()) {
+    await until(() => p.spoken.length === i + 1);
+    assert.equal(p.spoken[i].text, expected);
+    p.spoken[i].onend();
+  }
+  await until(async () => (await p.store.exportProgress()).progressEvents.every(e => e.completedAt));
+  const finished = await p.store.exportProgress();
+  await importMorning(p, data);
+  assert.deepEqual(await p.store.exportProgress(), finished);
+  await p.editor.changeAccount('other');
+  assert.equal((await p.store.exportProgress()).events.length, 0);
+  assert.equal((await p.store.learningSnapshot()).packages.length, 0);
+  assert.ok(!(await p.store.list()).some(d => d.learning));
+  await assert.rejects(p.store.preparePackage(data), /account mismatch/);
+  await p.editor.changeAccount('demo');
+  assert.deepEqual(await p.store.exportProgress(), finished);
+});
+
+test('replacement removes unfinished progress and retains completed history across package revisions', async t => {
+  const p = await page(t), data = JSON.parse(source('fixtures/morning.json'));
+  await p.editor.changeAccount('demo');
+  await importMorning(p, data);
+  p.w.document.querySelector('[data-package-play]').click();
+  await until(() => p.spoken.length === 1);
+  p.spoken[0].onend();
+  await until(() => p.spoken.length === 2);
+  p.$('stop').click();
+  const completed = (await p.store.exportProgress()).progressEvents.find(e => e.occurrenceId === 'first');
+  assert.ok(completed.completedAt);
+  data.input.packages.push(require('./learning-engine').planLearning(data.input).proposedPackage);
+  Object.assign(data.input.carryDecisions[0], { variantId: 'carry-half', newOccurrenceId: 'replacement' });
+  await importMorning(p, data);
+  const result = await p.store.exportProgress();
+  assert.equal(result.events.length, 3);
+  assert.ok(!result.progressEvents.some(e => e.occurrenceId === 'prior'));
+  assert.equal(result.progressEvents.find(e => e.occurrenceId === 'replacement').offset, 0);
+  assert.deepEqual(result.progressEvents.find(e => e.occurrenceId === 'first'), completed);
+  await p.store.exportBackup();
+  p.w.document.querySelector('[data-package-play]').click();
+  await until(() => p.spoken.length === 3);
+  assert.equal(p.spoken[2].text, 'Replacement.');
 });

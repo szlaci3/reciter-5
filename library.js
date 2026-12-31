@@ -168,8 +168,8 @@
     // playback and backup all see the same library. Swap atomically with
     // the generation fence used by saves and imports in other tabs.
     async changeAccount(accountId, startup = false) {
-      const { documents, meta } = this.db;
-      const result = await this.db.transaction('rw', documents, meta, async () => {
+      const { documents, meta, packages, progress } = this.db;
+      const result = await this.db.transaction('rw', documents, meta, packages, progress, async () => {
         if (!startup) await this.assertGeneration();
         const previous = (await meta.get('active-account'))?.value || null;
         const shelf = id => 'account-documents:' + encodeURIComponent(id);
@@ -224,6 +224,21 @@
           for (const [key, value] of migrated) await meta.put({ key, value });
         }
         if (changed) {
+          // Planner rows follow their account. Leave device-only v1 packages alone.
+          const planShelf = id => 'account-plans:' + JSON.stringify(id);
+          const outgoing = {};
+          const incomingPlan = (await meta.get(planShelf(accountId)))?.value;
+          for (const table of [documents, packages, progress]) {
+            const field = table.schema.primKey.name;
+            const rows = previous ? await table.where(field).startsWith('b47_')
+              .filter(row => table !== documents || !!row.learning).toArray() : [];
+            outgoing[table.name] = rows;
+            await table.bulkDelete(rows.map(row => row[field]));
+            if (incomingPlan) await table.bulkAdd(incomingPlan[table.name]);
+          }
+          if (previous) await meta.put({ key: planShelf(previous), value: outgoing });
+          await meta.delete(planShelf(accountId));
+          await meta.delete('learning-listening');
           await meta.put({ key: selection(previous), value: selected });
           selected = (await meta.get(selection(accountId)))?.value;
           if (accountId) {
@@ -288,6 +303,8 @@
         await this.assertGeneration();
         const current = await this.db.documents.get(draft.id);
         if (!current || current.trashedAt || current.revision !== draft.revision) throw conflict();
+        if (current.learning && current.id.startsWith('b47_') &&
+          (current.text !== draft.text || current.title !== draft.title)) throw conflict();
         if (draft.links !== undefined) {
           if (!validLinks(current.id, draft.links)) throw conflict();
           const previous = new Set(current.links);
@@ -316,6 +333,8 @@
     async prepareImport(value, mode) {
       if (!['replace', 'add'].includes(mode)) throw new Error('Choose Import database or Add to database.');
       const backup = validateBackup(value);
+      if (backup.progress.some(p => p.planner && p.planner.accountId !== this.accountId))
+        throw new Error('Learning account mismatch.');
       return this.db.transaction('r', this.db.documents, this.db.meta, this.db.packages, this.db.progress, async () => {
         await this.assertGeneration();
         const documents = await this.list(), byId = new Map(documents.map(doc => [doc.id, doc]));
@@ -389,6 +408,7 @@
             topicId: remap.get(e.topicId) || e.topicId, occurrenceId: occurrenceMap.get(e.occurrenceId) || e.occurrenceId })) };
           const existing = await this.db.packages.get(copy.id);
           if (existing && JSON.stringify(existing) === JSON.stringify(copy)) continue;
+          if (existing && copy.id.startsWith('b47_')) throw new Error('Conflicting planner backup.');
           if (existing) copy.id = newId();
           await this.db.packages.put(copy);
         }

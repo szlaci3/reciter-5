@@ -390,7 +390,8 @@
         onTextChanged();
       }
       title.disabled = material.disabled = tags.disabled = !ready || busy || !active;
-      title.readOnly = material.readOnly = tags.readOnly = trashed;
+      tags.readOnly = trashed;
+      title.readOnly = material.readOnly = trashed || Boolean(active?.learning && activeId.startsWith('b47_'));
       $('new-document').disabled = !ready || busy;
       for (const id of ['export-database', 'import-database', 'add-database', 'apply-import', 'cancel-import', 'import-policy']) {
         $(id).disabled = !ready || busy;

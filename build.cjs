@@ -13,6 +13,14 @@ async function build() {
   await fs.rm(dist, { recursive: true, force: true });
   await fs.mkdir(dist, { recursive: true });
   await Promise.all(files.map(name => fs.copyFile(path.join(__dirname, name), path.join(dist, name))));
+  await fs.writeFile(path.join(dist, 'learning.js'), browserLearning());
   console.log('Static frontend ready in dist/');
 }
-build().catch(error => { console.error(error); process.exitCode = 1; });
+// Scope the unchanged CommonJS planner to this browser bundle.
+function browserLearning() {
+  const read = name => require('node:fs').readFileSync(path.join(__dirname, name), 'utf8');
+  return read('learning.js') + '\n(function(module){\n' + read('learning-engine.js') +
+    '\nglobalThis.ReciterEngine = module.exports;\n})({});\n' + read('learning-plan.js');
+}
+module.exports = { browserLearning };
+if (require.main === module) build().catch(error => { console.error(error); process.exitCode = 1; });

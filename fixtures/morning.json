@@ -1,0 +1,239 @@
+{
+  "format": "reciter-plan",
+  "version": 1,
+  "input": {
+    "accountId": "demo",
+    "localDate": "2026-03-02",
+    "timeZone": "UTC",
+    "now": "2026-03-02T09:00:00Z",
+    "packageId": "morning",
+    "mode": "propose",
+    "inbox": [],
+    "draft": null,
+    "overrides": [],
+    "topics": [
+      {
+        "accountId": "demo",
+        "id": "new",
+        "kind": "repertoire",
+        "title": "new",
+        "originalId": "new-original",
+        "optedIn": true
+      },
+      {
+        "accountId": "demo",
+        "id": "carry",
+        "kind": "repertoire",
+        "title": "carry",
+        "originalId": "carry-original",
+        "optedIn": true
+      },
+      {
+        "accountId": "demo",
+        "id": "due",
+        "kind": "repertoire",
+        "title": "due",
+        "originalId": "due-original",
+        "optedIn": true
+      }
+    ],
+    "originals": [
+      {
+        "accountId": "demo",
+        "id": "new-original",
+        "topicId": "new",
+        "revision": 1,
+        "textHash": "122f6e66",
+        "normalizedLength": 11,
+        "contentLengthPct": 100
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-original",
+        "topicId": "carry",
+        "revision": 1,
+        "textHash": "2206a00e",
+        "normalizedLength": 18,
+        "contentLengthPct": 100
+      },
+      {
+        "accountId": "demo",
+        "id": "due-original",
+        "topicId": "due",
+        "revision": 1,
+        "textHash": "ae57ed3c",
+        "normalizedLength": 57,
+        "contentLengthPct": 100
+      }
+    ],
+    "variants": [
+      {
+        "accountId": "demo",
+        "id": "new-full",
+        "topicId": "new",
+        "kind": "full",
+        "targetStage": "initial_full",
+        "originalId": "new-original",
+        "originalTextHash": "122f6e66",
+        "textHash": "122f6e66",
+        "normalizedLength": 11,
+        "contentLengthPct": 100
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-full",
+        "topicId": "carry",
+        "kind": "full",
+        "targetStage": "initial_full",
+        "originalId": "carry-original",
+        "originalTextHash": "2206a00e",
+        "textHash": "2206a00e",
+        "normalizedLength": 18,
+        "contentLengthPct": 100
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-half",
+        "topicId": "carry",
+        "kind": "half",
+        "targetStage": "half_initial",
+        "originalId": "carry-original",
+        "originalTextHash": "2206a00e",
+        "textHash": "815311eb",
+        "normalizedLength": 12,
+        "contentLengthPct": 50
+      },
+      {
+        "accountId": "demo",
+        "id": "due-full",
+        "topicId": "due",
+        "kind": "full",
+        "targetStage": "initial_full",
+        "originalId": "due-original",
+        "originalTextHash": "ae57ed3c",
+        "textHash": "ae57ed3c",
+        "normalizedLength": 57,
+        "contentLengthPct": 100
+      },
+      {
+        "accountId": "demo",
+        "id": "due-half",
+        "topicId": "due",
+        "kind": "half",
+        "targetStage": "half_initial",
+        "originalId": "due-original",
+        "originalTextHash": "ae57ed3c",
+        "textHash": "1da5265b",
+        "normalizedLength": 13,
+        "contentLengthPct": 50
+      }
+    ],
+    "schedules": [
+      {
+        "accountId": "demo",
+        "topicId": "due",
+        "stage": "half_initial",
+        "status": "active",
+        "dueDate": "2026-03-02",
+        "completedStage": "repeat_full",
+        "lastCompletedAt": "2026-03-01T08:00:00Z"
+      }
+    ],
+    "packages": [
+      {
+        "accountId": "demo",
+        "id": "yesterday",
+        "localDate": "2026-03-01",
+        "revision": 1,
+        "entries": [
+          {
+            "accountId": "demo",
+            "topicId": "carry",
+            "occurrenceId": "prior",
+            "variantId": "carry-full",
+            "textHash": "2206a00e",
+            "group": "new",
+            "resumeOffset": 0
+          }
+        ]
+      }
+    ],
+    "progressEvents": [
+      {
+        "accountId": "demo",
+        "topicId": "carry",
+        "occurrenceId": "prior",
+        "variantId": "carry-full",
+        "textHash": "2206a00e",
+        "eventId": "saved:1",
+        "offset": 4,
+        "heardThrough": 4,
+        "completedAt": null,
+        "updatedAt": "2026-03-01T10:00:00.123+02:00"
+      }
+    ],
+    "selections": [
+      {
+        "accountId": "demo",
+        "topicId": "new",
+        "occurrenceId": "first",
+        "kind": "new"
+      }
+    ],
+    "carryDecisions": [
+      {
+        "accountId": "demo",
+        "topicId": "carry",
+        "sourcePackageId": "yesterday",
+        "sourceOccurrenceId": "prior",
+        "decision": "keep"
+      }
+    ]
+  },
+  "texts": {
+    "originals": [
+      {
+        "accountId": "demo",
+        "id": "new-original",
+        "text": "Begin here."
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-original",
+        "text": "  🌞   \n\n   Continue here.  "
+      },
+      {
+        "accountId": "demo",
+        "id": "due-original",
+        "text": "This original stays intact. A longer explanation follows."
+      }
+    ],
+    "variants": [
+      {
+        "accountId": "demo",
+        "id": "new-full",
+        "text": "Begin here."
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-full",
+        "text": "  🌞   \n\n   Continue here.  "
+      },
+      {
+        "accountId": "demo",
+        "id": "carry-half",
+        "text": "Replacement."
+      },
+      {
+        "accountId": "demo",
+        "id": "due-full",
+        "text": "This original stays intact. A longer explanation follows."
+      },
+      {
+        "accountId": "demo",
+        "id": "due-half",
+        "text": "Short review."
+      }
+    ]
+  }
+}

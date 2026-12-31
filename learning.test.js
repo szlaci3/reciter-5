@@ -117,3 +117,31 @@ test('a package tap cancels prior audio callbacks before unlocking the shared el
   await queue.start({ entries: [] });
   assert.deepEqual(events.slice(0, 2), ['stop', 'unlock']);
 });
+
+test('fresh occurrence with identical text clears old position, respects accounts and rejects mixed files', async t => {
+  const s = await store(t), file = require('./fixtures/morning.json');
+  await assert.rejects(apply(s, file), /account mismatch/);
+  await s.changeAccount('demo');
+  await apply(s, file);
+  const original = await s.learningSnapshot();
+  const bad = structuredClone(file);
+  bad.texts.variants[0].accountId = 'other';
+  await assert.rejects(apply(s, bad), /foreign/);
+  assert.deepEqual(await s.learningSnapshot(), original);
+  const next = structuredClone(file);
+  next.input.packages.push(require('./learning-engine').planLearning(file.input).proposedPackage);
+  next.input.carryDecisions = [];
+  next.input.selections.push({accountId:'demo', topicId:'carry', kind:'new', occurrenceId:'again'});
+  await apply(s, next);
+  const retry = await s.learningSnapshot();
+  assert.equal(retry.progress.length, 3);
+  assert.equal(retry.progress.find(p => p.planner.occurrenceId === 'again').offset, 0);
+  assert.ok(!retry.progress.some(p => p.planner.occurrenceId === 'prior'));
+  await apply(s, next);
+  assert.deepEqual(await s.learningSnapshot(), retry);
+  await s.changeAccount('other');
+  await apply(s, JSON.parse(JSON.stringify(file).replaceAll('"demo"', '"other"')));
+  assert.ok((await s.exportProgress()).progressEvents.every(e => e.accountId === 'other'));
+  await s.changeAccount('demo');
+  assert.deepEqual(await s.learningSnapshot(), retry);
+});
