@@ -5,7 +5,8 @@ const { JSDOM } = require('jsdom');
 const { IDBFactory, IDBKeyRange } = require('fake-indexeddb');
 const source = name => readFileSync(require.resolve('./' + name), 'utf8');
 async function until(condition) {
-  for (let i = 0; i < 200; i++) {
+  // Allow the default two-second break between package items.
+  for (let i = 0; i < 600; i++) {
     if (await condition()) return;
     await new Promise(resolve => setTimeout(resolve, 5));
   }
@@ -964,4 +965,38 @@ test('reload during a pending pause recovers the word only for the same package 
     await until(() => next.spoken.length === 1);
     assert.equal(next.spoken[0].text, revise ? 'A small CSS example.' : 'CSS example.');
   }
+});
+
+test('package pause holds the next item through the gap and zero skips the next timer', async t => {
+  const p = await page(t);
+  await p.editor.changeAccount('demo');
+  await importMorning(p, JSON.parse(source('fixtures/morning.json')));
+  const button = () => p.w.document.querySelector('[data-package-play]');
+  p.edit('gap', '0.5');
+  button().click();
+  await until(() => p.spoken.length === 1 && !button().disabled);
+  const timeout = p.w.setTimeout.bind(p.w);
+  let expire;
+  p.w.setTimeout = (fn, ms, ...args) => {
+    if (ms === 500) { expire = fn; return 1; }
+    return timeout(fn, ms, ...args);
+  };
+  p.spoken[0].onend();
+  assert.equal(button().textContent, 'Pause');
+  assert.equal(p.$('play').textContent, 'Replay');
+  button().click();
+  assert.equal(button().textContent, 'Resume');
+  await expire();
+  assert.equal(p.spoken.length, 1);
+  button().click();
+  assert.equal(button().textContent, 'Pause');
+  await until(() => p.spoken.length === 2);
+  p.edit('gap', '0');
+  p.spoken[1].onend();
+  assert.equal(button().textContent, 'Pause');
+  await until(() => p.spoken.length === 3);
+  assert.deepEqual(p.spoken.map(u => u.text), ['Begin here.', 'Continue here.', 'Short review.']);
+  p.spoken[2].onend();
+  assert.equal(button().textContent, 'Replay');
+  await until(async () => (await p.store.exportProgress()).progressEvents.every(e => e.completedAt));
 });

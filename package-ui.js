@@ -47,14 +47,24 @@
       await this.pending;
       if (this.retryWrite) await this.retryWrite();
     }
-    cancel() { this.generation++; this.context = null; this.player.stop(); this.changed(); }
+    clearGap() {
+      if (this.gap) this.player.timers.clearTimeout(this.gap.timer);
+      this.gap = null;
+    }
+    toggleGap() {
+      const gap = this.gap;
+      gap.paused = !gap.paused;
+      if (!gap.paused) gap.resume?.();
+    }
+    cancel() { this.clearGap(); this.generation++; this.context = null; this.player.stop(); this.changed(); }
     textChanged() { if (!this.switching) this.cancel(); }
-    async start(pack, topicId = null, automatic = false) {
+    async start(pack, topicId = null, gap = null) {
+      if (!gap) this.clearGap();
       const token = ++this.generation;
       // Remove old audio callbacks before unlocking the shared element. The
       // silent unlock must never complete the previous topic accidentally.
       this.context = null; this.player.stop();
-      if (!automatic) this.unlock();
+      if (!gap) this.unlock();
       await this.flush();
       if (token !== this.generation) return;
       const snapshot = await this.editor.store.learningSnapshot(topicId ? null : pack);
@@ -107,18 +117,39 @@
         }
         await this.editor.store.db.meta.put({ key: 'learning-listening', value: { packageId: pack.id, occurrenceId: entries[index].occurrenceId } });
       } finally { this.switching = false; }
-      if (token === this.generation && this.context) { this.play(); this.changed(); }
+      if (token !== this.generation || !this.context) return;
+      const begin = () => {
+        this.clearGap();
+        this.play(); this.changed();
+      };
+      // A tap can arrive during navigation or the metadata write.
+      if (gap?.paused) gap.resume = begin;
+      else begin();
     }
     async advance() {
-      const token = this.generation, context = this.context;
+      const context = this.context;
       if (!context) return;
-      try {
-        await this.flush();
-        if (token !== this.generation || this.player.state !== 'ended') return;
-        const next = context.entries[context.index + 1];
-        if (next) await this.start(context.pack, next.topicId, true);
-        else this.changed();
-      } catch (error) { this.error(error); }
+      const next = context.entries[context.index + 1];
+      if (!next) { await this.flush().catch(this.error); this.changed(); return; }
+
+      // Keep the package active independently of the finished article.
+      const gap = this.gap = { pack: context.pack, paused: false };
+      const proceed = async () => {
+        if (this.gap !== gap) return;
+        gap.resume = null;
+        try {
+          await this.flush();
+          if (this.gap !== gap) return;
+          if (this.player.state !== 'ended') { this.clearGap(); this.changed(); return; }
+          if (gap.paused) gap.resume = proceed;
+          else await this.start(context.pack, next.topicId, gap);
+        } catch (error) {
+          if (this.gap === gap) { this.cancel(); this.error(error); }
+        }
+      };
+      const delay = this.player.settings().gap * 1000;
+      if (!delay) return proceed();
+      gap.timer = this.player.timers.setTimeout(proceed, delay);
     }
     async restore() {
       const saved = (await this.editor.store.db.meta.get('learning-listening'))?.value;
@@ -154,13 +185,19 @@
       $('apply-package').disabled = busy || editor.busy;
     }
     function sync() {
+      // Article Replay takes ownership if invoked during the package break.
+      if (queue.gap && player.state === 'speaking') queue.clearGap();
       if (!snapshot || !root.document) return;
       for (const button of document.querySelectorAll('[data-package-play]')) {
         const active = queue.context?.pack.id === button.dataset.packagePlay;
-        button.textContent = active && ['speaking', 'waiting'].includes(player.state) ? 'Pause'
+        const between = queue.gap?.pack.id === button.dataset.packagePlay;
+        const more = active && queue.context.index + 1 < queue.context.entries.length;
+        button.textContent = between ? (queue.gap.paused ? 'Resume' : 'Pause')
+          : more && player.state === 'ended' ? 'Pause'
+          : active && ['speaking', 'waiting'].includes(player.state) ? 'Pause'
           : active && player.state === 'paused' ? 'Resume' : active && player.state === 'ended' ? 'Replay' : 'Play';
         const pack = snapshot.packages.find(p => p.id === button.dataset.packagePlay);
-        button.disabled = busy || editor.busy || !pack?.entries.some(e => snapshot.documents.some(d => d.id === e.topicId && !d.trashedAt && d.text.trim()));
+        button.disabled = !between && (busy || editor.busy || !pack?.entries.some(e => snapshot.documents.some(d => d.id === e.topicId && !d.trashedAt && d.text.trim())));
       }
     }
     async function refresh() {
@@ -181,11 +218,15 @@
         open.onclick = () => { if (opened.has(pack.id)) opened.delete(pack.id); else opened.add(pack.id); render(); };
         const playButton = document.createElement('button'); playButton.dataset.packagePlay = pack.id;
         playButton.setAttribute('aria-label', 'Play, pause or resume ' + open.textContent);
-        playButton.onclick = run(async () => {
+        const togglePlayback = run(async () => {
           if (queue.context?.pack.id === pack.id && ['speaking', 'waiting'].includes(player.state)) player.pause();
           else if (queue.context?.pack.id === pack.id && player.state === 'paused') play();
           else await queue.start(pack);
         });
+        playButton.onclick = () => {
+          if (queue.gap?.pack.id !== pack.id) return togglePlayback();
+          queue.toggleGap(); sync();
+        };
         heading.append(open, playButton); card.append(heading);
         const body = document.createElement('div'); body.hidden = !opened.has(pack.id);
         for (const priority of root.ReciterLearning.priorities) {
@@ -250,6 +291,7 @@
     });
     const previousAccountChange = editor.onAccountChange;
     editor.onAccountChange = () => {
+      queue.cancel();
       plan = snapshot = null;
       opened.clear();
       $('package-review').hidden = true;
