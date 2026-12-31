@@ -124,12 +124,15 @@
     }
   }
 
+  const cursorKey = (account, id) => 'listening-cursor:' + JSON.stringify([account, id]);
   function install(Store, newId) {
     Object.assign(Store.prototype, {
-      async learningSnapshot() {
+      async learningSnapshot(pack) {
         return this.db.transaction('r', this.db.documents, this.db.packages, this.db.progress, this.db.meta, async () => {
           await this.assertGeneration();
-          return { documents: await this.list(), packages: await this.db.packages.toArray(), progress: await this.db.progress.toArray() };
+          const snapshot = { documents: await this.list(), packages: await this.db.packages.toArray(), progress: await this.db.progress.toArray() };
+          if (pack) snapshot.cursor = (await this.db.meta.get(cursorKey(this.accountId, pack.id)))?.value;
+          return snapshot;
         });
       },
       async preparePackage(value) {
@@ -183,7 +186,7 @@
           return data.package.id;
         });
       },
-      async saveProgress(value) {
+      async saveProgress(value, cursor) {
         return this.db.transaction('rw', this.db.documents, this.db.progress, this.db.meta, async () => {
           await this.assertGeneration();
           const p = progress(value), doc = await this.db.documents.get(p.topicId), old = await this.db.progress.get(p.occurrenceId);
@@ -200,6 +203,14 @@
           p.completedAt = old.completedAt || p.completedAt;
           p.updatedAt = Math.max(Date.now(), p.updatedAt, old.updatedAt + 1, p.completedAt || 0);
           await this.db.progress.put(p);
+          // Completion is historical. Track the current pass independently,
+          // committing its pointer and progress in the same transaction.
+          if (cursor) {
+            if (cursor.accountId !== this.accountId) fail('account changed during playback.');
+            const key = cursorKey(this.accountId, cursor.packageId);
+            if (value.completedAt) await this.db.meta.delete(key);
+            else await this.db.meta.put({ key, value: cursor });
+          }
           return p;
         });
       },

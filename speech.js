@@ -105,9 +105,12 @@
     pause() {
       if (this.state !== 'speaking' && this.state !== 'waiting') return;
       if (this.state === 'waiting') {
-        this.invalidate(); this.state = 'paused'; this.update(); return;
+        this.invalidate(); this.state = 'paused'; this.update();
+        this.onCheckpoint?.({ offset: this.passageStart(), heardThrough: this.heardThrough, paused: true });
+        return;
       }
       this.state = 'paused'; this.update(); this.synth.pause();
+      this.onCheckpoint?.({ ...this.checkpoint(), offset: this.wordOffset, paused: true });
     }
     speak() {
       const token = ++this.generation;
@@ -132,9 +135,21 @@
       utterance.voice = settings.voice;
       utterance.lang = settings.voice?.lang || 'en-GB';
       utterance.pitch = settings.pitch; utterance.rate = settings.rate;
+      const start = this.passageStart() + this.partStarts[this.part];
+      this.wordOffset = start;
+      // Device voice reports UTF-16 positions relative to this utterance.
+      // Keep native pause/resume intact. Persist the last word on pause.
+      utterance.onboundary = ({ charIndex, name }) => {
+        if (token !== this.generation || this.state !== 'speaking' || name === 'sentence'
+          || !Number.isInteger(charIndex) || charIndex < 0 || charIndex >= utterance.text.length
+          || /[\uDC00-\uDFFF]/.test(utterance.text[charIndex])) return;
+        this.wordOffset = Math.max(this.wordOffset, start + charIndex);
+        if (start <= this.heardThrough || !this.items.join('\n\n').slice(this.heardThrough, start).trim()) {
+          this.heardThrough = Math.max(this.heardThrough, this.wordOffset);
+        }
+      };
       utterance.onend = () => {
         if (token !== this.generation) return;
-        const start = this.passageStart() + this.partStarts[this.part];
         const end = start + parts[this.part].length;
         const full = this.items.join('\n\n');
         if (start <= (this.heardThrough || 0) || !full.slice(this.heardThrough || 0, start).trim()) {

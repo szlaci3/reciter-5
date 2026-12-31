@@ -1,5 +1,14 @@
 /* One package queue shares the existing player and document editor. */
 (function (root) {
+  // A reload can interrupt IndexedDB before a pause commits. Keep only
+  // identifiers and offsets in this tab until that transaction finishes.
+  const pendingKey = 'reciter-pending-pause';
+  function pendingPause() {
+    try { return JSON.parse(root.sessionStorage.getItem(pendingKey)); } catch { return null; }
+  }
+  function clearPause(eventId) {
+    try { if (pendingPause()?.eventId === eventId) root.sessionStorage.removeItem(pendingKey); } catch {}
+  }
   class PackageQueue {
     constructor({ editor, player, play, unlock = () => {}, changed = () => {}, error = () => {} }) {
       Object.assign(this, { editor, player, play, unlock, changed, error });
@@ -13,15 +22,30 @@
       const event = { eventId: root.ReciterLibrary.newId(), occurrenceId: context.entry.occurrenceId,
         topicId: context.entry.topicId, textHash: context.textHash, offset: checkpoint.offset,
         heardThrough: checkpoint.heardThrough, completedAt: checkpoint.completed ? Date.now() : null, updatedAt: Date.now() };
-      this.pending = this.pending.then(() => this.editor.store.saveProgress(event)).then(() => { this.failure = null; this.retryEvent = null; })
-        .catch(error => { this.failure = error; this.retryEvent = event; this.error(error); });
+      const { accountId, pack, inFlight } = context;
+      const cursor = { accountId, packageId: pack.id, revision: pack.revision,
+        occurrenceId: event.occurrenceId, eventId: event.eventId };
+      if (checkpoint.paused) {
+        try {
+          root.sessionStorage.setItem(pendingKey, JSON.stringify({ ...cursor, textHash: event.textHash,
+            offset: event.offset, heardThrough: event.heardThrough, previous: [context.savedId, ...inFlight] }));
+        } catch { /* IndexedDB still works when session storage is blocked. */ }
+      }
+      inFlight.add(event.eventId);
+      const write = async () => {
+        await this.editor.store.saveProgress(event, cursor);
+        context.savedId = event.eventId;
+        inFlight.delete(event.eventId);
+        if (checkpoint.paused) clearPause(event.eventId);
+        if (context.recoveredId) clearPause(context.recoveredId);
+        this.failure = this.retryWrite = null;
+      };
+      this.pending = this.pending.then(write)
+        .catch(error => { this.failure = error; this.retryWrite = write; this.error(error); });
     }
     async flush() {
       await this.pending;
-      if (this.failure && this.retryEvent) {
-        await this.editor.store.saveProgress(this.retryEvent);
-        this.failure = null; this.retryEvent = null;
-      }
+      if (this.retryWrite) await this.retryWrite();
     }
     cancel() { this.generation++; this.context = null; this.player.stop(); this.changed(); }
     textChanged() { if (!this.switching) this.cancel(); }
@@ -33,15 +57,33 @@
       if (!automatic) this.unlock();
       await this.flush();
       if (token !== this.generation) return;
-      const snapshot = await this.editor.store.learningSnapshot();
+      const snapshot = await this.editor.store.learningSnapshot(topicId ? null : pack);
       if (token !== this.generation) return;
       const entries = [...pack.entries].sort((a, b) => root.ReciterLearning.priorities.indexOf(a.priority) - root.ReciterLearning.priorities.indexOf(b.priority))
         .filter(e => snapshot.documents.some(d => d.id === e.topicId && !d.trashedAt && d.text.trim()));
+      const { accountId } = this.editor.store;
+      const pending = !topicId && pendingPause();
+      function match(cursor, interrupted) {
+        if (!cursor || cursor.accountId !== accountId || cursor.packageId !== pack.id || cursor.revision !== pack.revision) return -1;
+        return entries.findIndex(e => {
+          if (e.occurrenceId !== cursor.occurrenceId) return false;
+          const p = snapshot.progress.find(p => p.occurrenceId === e.occurrenceId);
+          const doc = snapshot.documents.find(d => d.id === e.topicId);
+          if (!p || p.topicId !== e.topicId || p.textHash !== root.ReciterLearning.fingerprint(doc.text)) return false;
+          if (!interrupted) return p.eventId === cursor.eventId;
+          const length = root.ReciterLearning.normalized(doc.text).length;
+          return cursor.textHash === p.textHash && Array.isArray(cursor.previous) && cursor.previous.includes(p.eventId)
+            && [cursor.offset, cursor.heardThrough].every(n => Number.isInteger(n) && n >= 0 && n <= length);
+        });
+      }
+      const interrupted = match(pending, true);
+      const resume = interrupted >= 0 ? interrupted : match(snapshot.cursor, false);
       let index = topicId ? entries.findIndex(e => e.topicId === topicId) : entries.findIndex(e => {
         const record = snapshot.progress.find(p => p.occurrenceId === e.occurrenceId);
         const doc = snapshot.documents.find(d => d.id === e.topicId);
         return !record?.completedAt || record.textHash !== root.ReciterLearning.fingerprint(doc.text);
       });
+      if (resume >= 0) index = resume;
       if (!topicId && index < 0 && entries.length) index = 0;
       if (index < 0 || !entries[index]) { this.cancel(); return; }
       this.player.stop(); this.context = null; this.switching = true;
@@ -53,8 +95,16 @@
         if (token !== this.generation) return;
         const textHash = root.ReciterLearning.fingerprint(doc.text);
         if (!record || record.textHash !== textHash) throw new Error('This topic changed on the phone. Import a corrected learning package before listening.');
-        this.context = { pack, entries, index, entry: entries[index], textHash };
-        this.player.restoreCheckpoint(record.completedAt ? { offset: 0, heardThrough: 0 } : record);
+        this.context = { pack, entries, index, entry: entries[index], textHash, accountId,
+          savedId: record.eventId, inFlight: new Set() };
+        const sameRecord = record.eventId === snapshot.progress.find(p => p.occurrenceId === record.occurrenceId)?.eventId;
+        if (sameRecord && interrupted >= 0) {
+          this.context.recoveredId = pending.eventId;
+          this.player.restoreCheckpoint(pending);
+        } else {
+          const replayFromStart = record.completedAt && !(sameRecord && resume >= 0);
+          this.player.restoreCheckpoint(replayFromStart ? null : record);
+        }
         await this.editor.store.db.meta.put({ key: 'learning-listening', value: { packageId: pack.id, occurrenceId: entries[index].occurrenceId } });
       } finally { this.switching = false; }
       if (token === this.generation && this.context) { this.play(); this.changed(); }
@@ -81,7 +131,8 @@
       if (index < 0 || entries[index].topicId !== this.editor.active?.id || this.editor.active.trashedAt) return;
       const record = snapshot.progress.find(p => p.occurrenceId === saved.occurrenceId);
       if (!record || record.completedAt || record.textHash !== root.ReciterLearning.fingerprint(this.editor.active.text)) return;
-      this.context = { pack, entries, index, entry: entries[index], textHash: record.textHash };
+      this.context = { pack, entries, index, entry: entries[index], textHash: record.textHash,
+        accountId: this.editor.store.accountId, savedId: record.eventId, inFlight: new Set() };
       this.player.restoreCheckpoint(record);
     }
   }

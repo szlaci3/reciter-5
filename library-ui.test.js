@@ -893,3 +893,75 @@ test('replacement removes unfinished progress and retains completed history acro
   await until(() => p.spoken.length === 3);
   assert.equal(p.spoken[2].text, 'Replacement.');
 });
+
+test('package Play resumes a completed replay after authenticated reload and retains completion history', async t => {
+  const p = await page(t), data = JSON.parse(source('fixtures/morning.json'));
+  const play = page => page.w.document.querySelector('[data-package-play]:not(:disabled)').click();
+  await p.editor.changeAccount('demo');
+  await importMorning(p, data);
+  play(p);
+  for (let i = 0; i < 3; i++) {
+    await until(() => p.spoken.length === i + 1);
+    p.spoken[i].onend();
+  }
+  const history = async page => Array.from((await page.store.exportProgress()).progressEvents, e => e.completedAt).sort();
+  await until(async () => (await history(p)).every(Boolean));
+  const completed = await history(p);
+  play(p);
+  await until(() => p.spoken.length === 4);
+  p.spoken[3].onboundary({ name: 'word', charIndex: 6 });
+  await until(() => p.w.document.querySelector('[data-package-play]:not(:disabled)'));
+  play(p);
+  await until(() => !p.w.sessionStorage.getItem('reciter-pending-pause'));
+
+  async function reopen(previous) {
+    previous.store.db.close(); previous.w.close();
+    const next = await page(t, { database: previous.database });
+    await next.editor.changeAccount('other');
+    assert.equal((await next.store.learningSnapshot()).packages.length, 0);
+    await next.editor.changeAccount('demo');
+    await until(() => next.w.document.querySelector('[data-package-play]:not(:disabled)'));
+    assert.equal(next.spoken.length, 0);
+    play(next);
+    await until(() => next.spoken.length === 1);
+    return next;
+  }
+  const second = await reopen(p);
+  assert.equal(second.spoken[0].text, 'here.');
+  second.spoken[0].onend();
+  await until(() => second.spoken.length === 2);
+  assert.equal(second.spoken[1].text, '🌞');
+  second.$('pause').click();
+  await until(() => !second.w.sessionStorage.getItem('reciter-pending-pause'));
+  const third = await reopen(second);
+  assert.equal(third.spoken[0].text, '🌞');
+  assert.deepEqual(await history(third), completed);
+});
+
+test('reload during a pending pause recovers the word only for the same package revision', async t => {
+  for (const revise of [false, true]) {
+    const p = await page(t), data = JSON.parse(source('fixtures/learning-package.json'));
+    const button = page => page.w.document.querySelector('[data-package-play]:not(:disabled)');
+    await importMorning(p, data);
+    button(p).click();
+    await until(() => p.spoken.length === 1);
+    await until(async () => (await p.store.learningSnapshot(data.package)).cursor);
+    p.store.saveProgress = () => new Promise(() => {});
+    p.spoken[0].onboundary({ name: 'word', charIndex: 8 });
+    p.$('pause').click();
+    const pending = p.w.sessionStorage.getItem('reciter-pending-pause');
+    assert.ok(pending);
+    p.store.db.close(); p.w.close();
+    const next = await page(t, { database: p.database, beforeApp(w) {
+      w.sessionStorage.setItem('reciter-pending-pause', pending);
+    } });
+    if (revise) {
+      data.package.revision++;
+      await importMorning(next, data);
+    }
+    await until(() => button(next));
+    button(next).click();
+    await until(() => next.spoken.length === 1);
+    assert.equal(next.spoken[0].text, revise ? 'A small CSS example.' : 'CSS example.');
+  }
+});

@@ -118,3 +118,28 @@ test('Edge packs sentences up to 300 characters and splits long sentences at a c
   const remainder = 'more '.repeat(100).trim() + '.';
   assert.deepEqual(edgeSegments(clause + ' ' + remainder), [clause, remainder]);
 });
+
+test('pause saves the current UTF-16 word without replacing native resume or counting skipped passages', () => {
+  const { player, spoken } = fixture(), saved = [];
+  player.onCheckpoint = p => saved.push(p);
+  player.setText('First.\n\n🌞 Now continue.');
+  player.select(1); player.play();
+  for (const charIndex of [3, 1, -1, 100, 0]) spoken[0].onboundary({ name: 'word', charIndex });
+  player.pause();
+  assert.equal(saved.at(-1).offset, 11);
+  assert.equal(saved.at(-1).heardThrough, 0);
+  player.play();
+  assert.equal(spoken.length, 1);
+  spoken[0].onend();
+  assert.equal(saved.at(-1).completed, false);
+});
+
+test('pause between passages saves the next passage even without word events', () => {
+  const { player, spoken } = fixture();
+  let checkpoint;
+  player.onCheckpoint = p => { checkpoint = p; };
+  player.setText('One.\n\nTwo.'); player.play(); spoken[0].onend(); player.pause();
+  assert.equal(checkpoint.offset, 6);
+  player.restoreCheckpoint(checkpoint); player.play();
+  assert.equal(spoken[1].text, 'Two.');
+});
